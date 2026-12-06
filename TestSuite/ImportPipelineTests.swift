@@ -281,6 +281,42 @@ enum ImportPipelineTests {
 
         // MARK: - 粘贴格式 × 端到端落点(每种格式都要能走到正确的目标)
 
+        h.runSuite("导入管线.Base64 标签不会写成模型") { t in
+            for gap in ["", "\n"] {
+                let (env, core) = makeEnv("pipe-annotated-base64-\(gap.isEmpty)")
+                defer { env.cleanup() }
+                let server = try MockHTTPServer(mode: .openAI)
+                let key = "sk-pipeline-encoded-1234567890123456-\(gap.isEmpty)"
+                let encoded = Data(key.utf8).base64EncodedString()
+                let raw = "baseurl：http://127.0.0.1:\(server.port)/v1\nkey (Base64)：\(gap)\(encoded)"
+                let added = try core.add(raw: raw, ccOverride: true, grokOverride: false,
+                                         cpaOverride: false, dshOverride: false)
+                t.expect(added.ok, "带注解的编码凭据导入成功")
+                t.equal(added.entry.key, key, "账本保存解码凭据")
+                t.equal(added.entry.models, ["gpt-5.6-sol", "glm-5.2"], "只导入网关实际模型")
+                t.equal(added.entry.targets, ["ccswitch-codex"], "按模型正确分发，不再写入默认 OpenCode")
+                t.expect(!env.read("codex.toml").lowercased().contains("base64"), "编码说明不写入客户端")
+                t.contains(env.read("codex.toml"), "model = \"gpt-5.6-sol\"", "激活真实模型")
+                t.equal(core.history.find(idPrefix: added.entry.id)?.models, added.entry.models, "账本与产物一致")
+            }
+        }
+        h.runSuite("导入管线.刷新修复旧 Base64 错误模型") { t in
+            let (env, core) = makeEnv("pipe-legacy-base64-repair")
+            defer { env.cleanup() }
+            let server = try MockHTTPServer(mode: .openAI)
+            let key = "sk-legacy-encoded-1234567890123456"
+            let raw = "baseurl: http://127.0.0.1:\(server.port)/v1\nkey (Base64):\n\(Data(key.utf8).base64EncodedString())"
+            let added = try core.add(raw: raw, ccOverride: true, grokOverride: false,
+                                     cpaOverride: false, dshOverride: false,
+                                     models: ["(Base64):"], force: true, appType: "opencode", appTypeForced: true)
+            t.equal(added.entry.models, ["(Base64):"], "复现旧版已写入的错误模型")
+            _ = try core.refreshModels(entryIDPrefix: added.entry.id)
+            let repaired = core.history.find(idPrefix: added.entry.id)!
+            t.equal(repaired.models, ["gpt-5.6-sol", "glm-5.2"], "刷新采用网关实际模型")
+            t.equal(repaired.targets, ["ccswitch-codex"], "旧 OpenCode 条目迁移到正确客户端")
+            t.expect(!env.read("opencode.json").contains("(Base64):"), "移除旧错误模型产物")
+            t.contains(env.read("codex.toml"), "model = \"gpt-5.6-sol\"", "修复真实客户端激活配置")
+        }
         h.runSuite("导入管线.格式端到端") { t in
             // JSON(openai 风格字段)
             let (e1, c1) = makeEnv("pipe-fmt-json")

@@ -316,14 +316,30 @@ public enum APITester {
     private static func testWithClientCompatibility(url: String, key: String, timeout: TimeInterval = 12, proxy: String? = nil, preferredModel: String? = nil, modelProbeTimes: [String: TimeInterval]? = nil, importedModels: [String]? = nil, probePool: [String]? = nil, styleHint: String? = nil) -> APITestResult {
         let standard = testOnce(url: url, key: key, timeout: timeout, proxy: proxy, preferredModel: preferredModel, modelProbeTimes: modelProbeTimes, importedModels: importedModels, probePool: probePool, styleHint: styleHint, clientProfile: .standard)
         guard standard.clientPolicyRestricted else { return standard }
+        // 目录或其他协议受限不能推翻已成功的对话；兼容身份可能拥有不同权限，
+        // 再探测反而会把普通身份下已验证的模型覆盖为认证失败。
+        if standard.ok && !standard.reachabilityOnly && !standard.quotaExhausted { return standard }
 
         let compatible = testOnce(url: url, key: key, timeout: timeout, proxy: proxy, preferredModel: preferredModel, modelProbeTimes: modelProbeTimes, importedModels: importedModels, probePool: probePool, styleHint: styleHint, clientProfile: .codexCLI)
-        if compatible.ok {
-            let compatibilityDetail = compatible.reachabilityOnly
-                ? compatible.detail + " | Codex CLI 兼容身份已接受，但尚未验证具体模型"
-                : compatible.detail + " | Codex CLI 兼容身份探测通过"
+        // 身份限制解除后，无论成功、额度不足还是上游故障，都采用真实结果。
+        // 不能只保留 ok/401，把 503 等重新退回第一次的「客户端限制」。
+        if compatible.ok || !compatible.clientPolicyRestricted {
+            let conclusion: String
+            if compatible.quotaExhausted {
+                conclusion = "Codex CLI 兼容身份已接受，但模型额度耗尽"
+            } else if compatible.reachabilityOnly {
+                conclusion = "Codex CLI 兼容身份已接受，但尚未验证具体模型"
+            } else if compatible.ok {
+                conclusion = "Codex CLI 兼容身份探测通过"
+            } else if compatible.authFailed {
+                conclusion = "Codex CLI 兼容身份已接受，但 key 认证失败"
+            } else if compatible.skippedForCooldown {
+                conclusion = "Codex CLI 兼容探测处于限流冷却，未重新验证模型"
+            } else {
+                conclusion = "Codex CLI 兼容身份探测未取得有效模型响应"
+            }
             return APITestResult(ok: compatible.ok, style: compatible.style, models: compatible.models,
-                                 detail: compatibilityDetail,
+                                 detail: compatible.detail + " | " + conclusion,
                                  authFailed: compatible.authFailed, needsProxy: compatible.needsProxy,
                                  quotaExhausted: compatible.quotaExhausted, chatDegraded: compatible.chatDegraded,
                                  workingModels: compatible.workingModels, quotaModels: compatible.quotaModels,
@@ -331,19 +347,7 @@ public enum APITester {
                                  modelLatencies: compatible.modelLatencies, transientFailure: compatible.transientFailure,
                                  reachabilityOnly: compatible.reachabilityOnly,
                                  skippedForCooldown: compatible.skippedForCooldown,
-                                 clientPolicyRestricted: false)
-        }
-        if compatible.authFailed {
-            return APITestResult(ok: false, style: compatible.style, models: compatible.models,
-                                 detail: compatible.detail + " | Codex CLI 兼容身份已接受，但 key 认证失败",
-                                 authFailed: true, needsProxy: compatible.needsProxy,
-                                 quotaExhausted: compatible.quotaExhausted, chatDegraded: compatible.chatDegraded,
-                                 workingModels: compatible.workingModels, quotaModels: compatible.quotaModels,
-                                 failedModels: compatible.failedModels, latencyMs: compatible.latencyMs,
-                                 modelLatencies: compatible.modelLatencies, transientFailure: compatible.transientFailure,
-                                 reachabilityOnly: compatible.reachabilityOnly,
-                                 skippedForCooldown: compatible.skippedForCooldown,
-                                 clientPolicyRestricted: false)
+                                 clientPolicyRestricted: compatible.clientPolicyRestricted)
         }
         return APITestResult(ok: standard.ok, style: standard.style, models: standard.models,
                              detail: standard.detail + " | 已尝试 Codex CLI 兼容身份，仍未通过",
@@ -383,6 +387,11 @@ public enum APITester {
             let probeOrder: [String]
             if let pool = probePool, !pool.isEmpty {
                 probeOrder = configuredProbeOrder(pool, preferred: preferredModel,
+                                                  modelProbeTimes: modelProbeTimes)
+            } else if models.isEmpty, let preferred = preferredModel?.trimmingCharacters(in: .whitespacesAndNewlines), !preferred.isEmpty {
+                // 目录不可用时仍须请求显式模型；不能让占位 "test" 的成功
+                // 冒充这个模型通过，也不能把真实成功证据过滤成空列表。
+                probeOrder = configuredProbeOrder([preferred], preferred: preferred,
                                                   modelProbeTimes: modelProbeTimes)
             } else {
                 probeOrder = chatProbeOrder(models, preferred: preferredModel,
@@ -1123,8 +1132,8 @@ public enum APITester {
                     compatible.style ?? style)
         }
         return (false,
-                (result.detail ?? "模型验证失败：端点不支持或请求超时/无响应") + " | 已尝试 Codex CLI 兼容身份，仍未通过",
-                result.style ?? style)
+                (compatible.detail ?? "模型验证失败：端点不支持或请求超时/无响应") + " | 已尝试 Codex CLI 兼容身份，仍未通过",
+                compatible.style ?? style)
     }
 
     /// 探测网关是否支持 OpenAI Responses API(供 codex wire_api 选择)

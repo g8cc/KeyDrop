@@ -334,7 +334,7 @@ public enum Parser {
     /// `baseurl: https://example.com/ key:<base64>`.
     /// The generic line parser cannot split on every colon because URLs contain
     /// colons too, so only recognized field labels at token boundaries are used.
-    private static let inlineLabeledPattern = #"(?i)(?:^|[\s,;])((?:anthropic[_-](?:auth[_-]?token|api[_-]?key|base[_-]?url|model)|base[_-]?url|baseurl|url|endpoint|host|api[_-]?key|apikey|api-key|auth[_-]?token|access[_-]?token|token|secret|key|default[_-]?model|claude[_-]?model|model|provider[_-]?name|provider|name|label|title))\s*[:=]\s*"#
+    private static let inlineLabeledPattern = #"(?i)(?:^|[\s,;])((?:anthropic[_-](?:auth[_-]?token|api[_-]?key|base[_-]?url|model)|base[ _-]?url|baseurl|url|endpoint|host|api[ _-]?key|apikey|api-key|auth[ _-]?token|access[ _-]?token|token|secret|key|default[_-]?model|claude[_-]?model|model|provider[_-]?name|provider|name|label|title)(?:\s*\(\s*base64\s*\)|\s*\[\s*base64\s*\]|base64)?)\s*[:=]\s*"#
 
     private static func inlineLabeledFields(_ line: String) -> [Cand]? {
         guard let re = compiled(inlineLabeledPattern, []) else { return nil }
@@ -413,6 +413,12 @@ public enum Parser {
         for l in lines {
             var line = l.hasPrefix("export ") ? String(l.dropFirst(7)) : l
             line = stripInlineComment(line).trimmingCharacters(in: .whitespaces)
+            // 说明文字可能在后续行；同一行的 URL/key 仍须按字段拆开，
+            // 不能只在整个输入恰好一行时才识别。
+            if let fields = inlineLabeledFields(line), fields.count > 1 {
+                cands.append(contentsOf: fields)
+                continue
+            }
             var lhs: String? = nil
             var eq: String.Index? = nil
             // 冒号优先级高于等号:base64 key 自带 `=` 填充(如 `API Key: c2st…==`),
@@ -469,6 +475,9 @@ public enum Parser {
     /// 含空格时只接受 2~4 个英文词(API Key / Base URL / Default Model),
     /// 中文短句仍走逐词切分,不把说明文字当字段名。
     static func isFieldLabel(_ s: String) -> Bool {
+        // key (Base64): 是凭据标签；括号注解不是可请求的模型名。
+        let s = regexReplace(s, #"(?i)\s*(?:\(\s*base64\s*\)|\[\s*base64\s*\])$"#, with: "")
+            .trimmingCharacters(in: .whitespaces)
         guard !s.isEmpty else { return false }
         guard s.contains(" ") else { return true }
         let words = s.components(separatedBy: " ").filter { !$0.isEmpty }
@@ -1494,6 +1503,7 @@ public enum Parser {
         guard s.contains(where: { $0.isLetter }) else { return false }
         if s.contains(where: { $0 == "$" || $0 == "！" || $0 == "？" || $0 == "!" || $0 == "?" }) { return false }
         let l = s.lowercased()
+        if l.trimmingCharacters(in: CharacterSet(charactersIn: "()[]:")) == "base64" { return false }
         if regexMatch(l, #"(rmb|usd|cny|yuan|元|块|钱包|余额)"#) { return false }
         // 带点的「纯主机名字符」默认当域名排除,但家族模型名(qwen3.8-flash /
         // gpt5.2-mini 等「家族词+数字」新版命名)与点分版本名(o3.5 / k2.5)必须放行:

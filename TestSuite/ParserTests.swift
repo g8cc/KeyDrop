@@ -3,6 +3,44 @@ import KeyDropCore
 
 enum ParserTests {
     static func run(_ h: Harness) {
+        h.runSuite("Parser.annotated Base64 credential labels") { t in
+            let key = "sk-encoded-regression-1234567890123456"
+            let encoded = Data(key.utf8).base64EncodedString()
+            let labels = ["key (Base64)", "API Key (base64)", "key（Base64）", "key [Base64]", "keybase64"]
+            for label in labels {
+                for separator in [":", "："] {
+                    for gap in ["", "\n"] {
+                        let parsed = try Parser.parse("baseurl：https://fixture.example.com/v1\n\n\(label)\(separator)\(gap)\(encoded)")
+                        t.equal(parsed.key, key, "解码 \(label) 标注的凭据")
+                        t.equal(parsed.url, "https://fixture.example.com/v1", "保留网关地址")
+                        t.equal(parsed.model, nil, "编码标签不能成为首选模型: \(label)")
+                        t.expect(parsed.models?.isEmpty ?? true, "编码标签不能进入模型列表: \(label)")
+                    }
+                }
+            }
+        }
+        h.runSuite("Parser.encoding annotations preserve explicit models") { t in
+            let key = "sk-annotated-regression-1234567890"
+            let encoded = Data(key.utf8).base64EncodedString()
+            let json = "{\"base_url\":\"https://fixture.example.com/v1\",\"api_key\":\"\(key)\"}"
+            let fixtures = [
+                "baseurl: https://fixture.example.com/v1 key (Base64): \(encoded)",
+                "baseurl: https://fixture.example.com/v1 API Key (Base64): \(encoded)",
+                "baseurl: https://fixture.example.com/v1\nkey (Base64): \(encoded)",
+                "\(json)\nkey (Base64):\n\(encoded)"
+            ]
+            for raw in fixtures {
+                let parsed = try Parser.parse(raw + "\nmodel: gpt-5.6-sol")
+                t.equal(parsed.key, key, "编码说明不污染凭据")
+                t.equal(parsed.url, "https://fixture.example.com/v1", "同行字段正确拆分")
+                t.equal(parsed.model, "gpt-5.6-sol", "保留显式模型")
+                t.equal(parsed.models, ["gpt-5.6-sol"], "说明文字不进入模型列表")
+            }
+            for marker in ["Base64", "(Base64):", "[base64]", "base64:"] {
+                t.expect(!Parser.looksLikeModel(marker), "编码标记不是模型: \(marker)")
+            }
+            t.expect(Parser.looksLikeModel("vendor/base64-model-1"), "编码词出现在模型 ID 内部仍可接受")
+        }
         h.runSuite("Parser.LLM 客户端 YAML 凭据") { t in
             let previous = ProcessInfo.processInfo.environment["KEYDROP_LLM_KEY"]
             setenv("KEYDROP_LLM_KEY", "", 1)

@@ -478,6 +478,24 @@ enum MonitoringRegressionTests {
             t.equal(points[MonitoringHTTPServer.models[1]]?.ok, false, "代理拒绝模型为红")
             t.equal(points[MonitoringHTTPServer.models[2]]?.ok, false, "代理服务失败模型为红")
         }
+        h.runSuite("Monitoring.missing catalog uses explicit preferred model without pool") { t in
+            for unavailable in [false, true] {
+                for model in MonitoringHTTPServer.models.prefix(2) {
+                    let server = try MonitoringHTTPServer(missingCatalog: true, catalogUnavailable: unavailable)
+                    let result = APITester.test(url: server.base, key: "sk-monitor-preferred-no-catalog", timeout: 2,
+                                                preferredModel: model)
+                    t.expect(server.requestCount(for: model) > 0, "空目录或 404 仍请求显式模型")
+                    t.equal(server.requestCount(for: "test"), 0, "不得用占位模型代替显式模型")
+                    t.equal(result.models, [], "不把配置模型冒充服务目录")
+                    if model == MonitoringHTTPServer.models[0] {
+                        t.equal(result.workingModels, [model], "保留真实模型成功证据")
+                    } else {
+                        t.expect(!result.ok && result.authFailed, "显式模型被拒绝不能借用占位模型通过")
+                        t.equal(result.failedModels, [model], "保留真实模型失败证据")
+                    }
+                }
+            }
+        }
         h.runSuite("Monitoring.empty catalog preserves explicit model identities") { t in
             let env = try TestEnv("monitor-empty-catalog")
             defer { env.cleanup() }

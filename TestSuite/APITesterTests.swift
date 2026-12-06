@@ -34,7 +34,7 @@ final class MockHTTPServer {
         case billingCentsSpent // 同上但 total_usage=10000(美分=$100)→ 用尽
         case html200All        // 任意路径 200 + HTML 兜底页(SPA),chat 也不例外
         case regionBlock403    // 任意路径 → 403 + JSON「access from your region is not available」(地域封锁,非 key 失效)
-        case clientPolicy403, clientPolicyCodex, clientPolicyCodexGatewayOnly, unrelatedCLIAuth401 // 正向客户端策略拒绝 / Codex 兼容回退 / 仅网关可达 / 反向误判保护
+        case clientPolicy403, clientPolicyCodex, clientPolicyCodexGatewayOnly, clientPolicyCodexQuota, clientPolicyCodexDegraded, clientPolicyCodexAuth, clientPolicyCodexMixed, unrelatedCLIAuth401 // 正向客户端策略拒绝 / Codex 兼容回退 / 仅网关可达 / 反向误判保护
         case cpaMgmt  // CPA 管理 API:config.yaml GET/PUT + auth-files 列表/下载/字段 PATCH(真实事故 v1.4.13)
         case webdav   // WebDAV:PUT 存/GET 取/MKCOL(账本同步回环测试)
         case magpie   // Magpie Web API:?k= 登录换 Cookie + providers 增删改
@@ -296,6 +296,24 @@ final class MockHTTPServer {
             } else {
                 body = "{\"error\":{\"message\":\"Only Codex CLI requests are permitted for this provider.\"}}"
             }
+        } else if mode == .clientPolicyCodexQuota || mode == .clientPolicyCodexDegraded || mode == .clientPolicyCodexAuth || mode == .clientPolicyCodexMixed {
+            if codexIdentity, method == "GET", target.hasSuffix("/models") {
+                body = "{\"data\":[{\"id\":\"gpt-codex-compatible\",\"object\":\"model\"}]}"
+            } else if method == "POST", target.contains("/chat/completions"), mode == .clientPolicyCodexMixed {
+                body = codexIdentity
+                    ? "{\"error\":{\"message\":\"invalid API key\"}}"
+                    : "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}"
+            } else if codexIdentity, method == "POST" {
+                if mode == .clientPolicyCodexQuota {
+                    body = "{\"error\":{\"message\":\"quota exhausted\"}}"
+                } else if mode == .clientPolicyCodexAuth {
+                    body = "{\"error\":{\"message\":\"invalid API key\"}}"
+                } else {
+                    body = "{\"error\":{\"message\":\"upstream unavailable\"}}"
+                }
+            } else {
+                body = "{\"error\":{\"message\":\"Only Codex CLI requests are permitted for this provider.\"}}"
+            }
         } else if mode == .clientPolicyCodexGatewayOnly {
             if codexIdentity, method == "POST", target.contains("/chat/completions") {
                 body = "{\"error\":{\"message\":\"unsupported model\"}}"
@@ -389,6 +407,17 @@ final class MockHTTPServer {
             status = "403 Forbidden"
         } else if mode == .clientPolicyCodex {
             status = codexIdentity ? "200 OK" : "403 Forbidden"
+        } else if mode == .clientPolicyCodexQuota || mode == .clientPolicyCodexDegraded || mode == .clientPolicyCodexAuth || mode == .clientPolicyCodexMixed {
+            if codexIdentity, method == "GET", target.hasSuffix("/models") {
+                status = "200 OK"
+            } else if method == "POST", target.contains("/chat/completions"), mode == .clientPolicyCodexMixed {
+                status = codexIdentity ? "401 Unauthorized" : "200 OK"
+            } else if codexIdentity, method == "POST" {
+                status = mode == .clientPolicyCodexQuota ? "429 Too Many Requests"
+                    : (mode == .clientPolicyCodexAuth ? "401 Unauthorized" : "503 Service Unavailable")
+            } else {
+                status = "403 Forbidden"
+            }
         } else if mode == .clientPolicyCodexGatewayOnly {
             if codexIdentity, method == "POST", target.contains("/chat/completions") {
                 status = "400 Bad Request"
@@ -782,6 +811,49 @@ enum APITesterTests {
                                                 model: "gpt-codex-compatible", timeout: 2)
             t.expect(model.ok, "显式模型验证也复用 Codex 兼容身份")
             t.contains(model.detail, "Codex CLI 兼容身份探测通过", "显式模型结果说明兼容身份")
+        }
+        h.runSuite("APITester.client compatibility preserves quota and upstream failures") { t in
+            for mode in [MockHTTPServer.Mode.clientPolicyCodexQuota, .clientPolicyCodexDegraded] {
+                let server = try MockHTTPServer(mode: mode)
+                let result = APITester.test(url: "http://127.0.0.1:\(server.port)/v1",
+                                            key: "sk-fixture-codex-failure", timeout: 2,
+                                            preferredModel: "gpt-codex-compatible")
+                t.expect(!result.authFailed && !result.clientPolicyRestricted, "身份限制已解除，不再标记认证/策略未知")
+                t.expect(!result.detail.contains("Codex CLI 兼容身份探测通过"), "无真实模型响应不能宣称通过")
+                if mode == .clientPolicyCodexQuota {
+                    t.equal(Core.healthFor(result).health, "quota", "保留兼容探测确认的额度耗尽")
+                    t.equal(result.quotaModels, ["gpt-codex-compatible"], "保留具体额度不足模型")
+                } else {
+                    t.equal(Core.healthFor(result).health, "err", "上游失败归入异常")
+                    t.expect(!result.ok, "503 不能通过")
+                    t.contains(result.detail, "503", "保留实际失败而非先前客户端策略")
+                    t.equal(result.failedModels, ["gpt-codex-compatible"], "保留模型失败证据")
+                }
+            }
+        }
+        h.runSuite("APITester.single model compatibility preserves actual failures") { t in
+            let fixtures: [(MockHTTPServer.Mode, String)] = [
+                (.clientPolicyCodexQuota, "429"), (.clientPolicyCodexDegraded, "503"), (.clientPolicyCodexAuth, "401")
+            ]
+            for (mode, status) in fixtures {
+                let server = try MockHTTPServer(mode: mode)
+                let result = APITester.testModelChat(base: "http://127.0.0.1:\(server.port)/v1",
+                                                     key: "sk-fixture-single-compatible-failure",
+                                                     model: "gpt-codex-compatible", timeout: 2)
+                t.expect(!result.ok, "兼容身份未取得实际模型响应不能通过")
+                t.contains(result.detail, status, "单模型入口保留兼容探测的真实 HTTP 状态")
+                t.expect(!result.detail.contains("key 状态未知"), "已解除客户端策略限制后不回报原策略拒绝")
+                t.expect(!result.detail.contains("兼容身份探测通过"), "失败不能显示验证通过")
+            }
+        }
+        h.runSuite("APITester.client catalog restrictions cannot override working chat") { t in
+            let server = try MockHTTPServer(mode: .clientPolicyCodexMixed)
+            let result = APITester.test(url: "http://127.0.0.1:\(server.port)/v1",
+                                        key: "sk-fixture-catalog-policy", timeout: 2,
+                                        preferredModel: "gpt-codex-compatible")
+            t.expect(result.ok && !result.authFailed, "目录受限不能覆盖普通身份下已通过的模型")
+            t.equal(result.workingModels, ["gpt-codex-compatible"], "保留真实对话证据")
+            t.equal(server.countRequests("/v1/chat/completions"), 1, "对话已通过时无需换身份重试")
         }
         h.runSuite("APITester.client compatibility keeps unverified gateway reachable") { t in
             let server = try MockHTTPServer(mode: .clientPolicyCodexGatewayOnly)
