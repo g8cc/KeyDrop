@@ -92,6 +92,28 @@ enum PoolCredentialTests {
             record.model = "chat-new"
             t.expect(record.modelListStatusLabel == nil, "已有模型不显示空目录说明")
         }
+        h.runSuite("PoolAudit.partial models do not become a wholly unusable pool") { t in
+            var record = HistoryTests.entry("pool-partial-models", ts: 1)
+            record.format = "cpa-multikey"; record.key = nil
+            record.poolKeys = ["sk-partial-first", "sk-partial-second"]
+            record.model = "chat-a"; record.models = ["chat-a", "chat-b"]; record.targets = []
+            record.healthAt = 10
+            let first = HistoryEntry.credentialID(record.poolKeys![0])
+            record.poolProbeLog = [first: record.scopedProbePoints([
+                "chat-a": ProbePoint(t: 10, ms: 1, ok: true),
+                "chat-b": ProbePoint(t: 10, ms: nil, ok: false)
+            ])]
+            t.equal(record.credentialStatus.passed, 0, "没有成员通过完整模型集")
+            t.equal(record.availability, .partial, "仍有真实模型成功时必须说明部分可用")
+            t.equal(HistorySections([record]).attention.count, 1, "部分模型可用归需关注")
+            record.poolProbeLog?[first]?["chat-b"] = nil
+            t.equal(record.availability, .partial, "部分模型未测也不能抹掉已验证的成功")
+            let denied = APITestResult(ok: false, style: "openai", models: [], detail: "401", authFailed: true)
+            record.health = "dead"
+            record.credentialProbeLog = [first: CredentialProbePoint(result: denied, models: record.configuredModels,
+                                                                     configurationID: record.probeConfigurationID, at: 11)]
+            t.equal(record.availability, .dead, "更新的认证拒绝优先于旧部分成功")
+        }
         h.runSuite("PoolAudit.failed CPA rotation retains original pool ownership") { t in
             let env = try TestEnv("pool-audit-failed-cpa-rotation")
             defer { env.cleanup() }

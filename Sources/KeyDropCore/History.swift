@@ -165,11 +165,13 @@ public struct HistoryEntry: Codable {
         SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    public var credentialStatus: ModelStatus {
+    public var credentialStatus: ModelStatus { credentialEvidence.status }
+
+    private var credentialEvidence: (status: ModelStatus, hasPartialModels: Bool) {
         let keys = credentialKeys
         let scope = probeConfigurationID
         let models = configuredModels.filter { !Core.isNonChatModel($0) }
-        var passed = 0, failed = 0
+        var passed = 0, failed = 0, hasPartialModels = false
         for key in keys {
             let id = Self.credentialID(key)
             let points = poolProbeLog?[id] ?? [:]
@@ -180,10 +182,13 @@ public struct HistoryEntry: Codable {
                summary.authFailed || Set(summary.models) == Set(models),
                summary.t >= (current.map(\.t).max() ?? -.infinity) {
                 failed += 1
-            } else if current.contains(where: { !$0.ok }) { failed += 1 }
-            else if !models.isEmpty, current.count == models.count { passed += 1 }
+            } else if current.contains(where: { !$0.ok }) {
+                failed += 1
+                if current.contains(where: { $0.ok }) { hasPartialModels = true }
+            } else if !models.isEmpty, current.count == models.count { passed += 1 }
+            else if current.contains(where: { $0.ok }) { hasPartialModels = true }
         }
-        return ModelStatus(total: keys.count, passed: passed, failed: failed)
+        return (ModelStatus(total: keys.count, passed: passed, failed: failed), hasPartialModels)
     }
 
     public var credentialStatusLabel: String? {
@@ -405,8 +410,10 @@ public struct HistoryEntry: Codable {
         if isDSHOnly { return .dshOnly }
         if (targetSyncErrors ?? [:]).keys.contains(where: { targets.contains($0) }) { return .syncError }
         if isCredentialPool, credentialKeys.count > 1 {
-            let credentials = credentialStatus
+            let evidence = credentialEvidence
+            let credentials = evidence.status
             if credentials.passed > 0, credentials.passed < credentials.total { return .poolPartial }
+            if credentials.passed == 0, evidence.hasPartialModels { return .partial }
             if credentials.passed == 0 {
                 // 没有任何成员通过时，认证/额度/网络失败优先，不能归为部分可用。
                 switch health {
