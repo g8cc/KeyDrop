@@ -53,6 +53,27 @@ check(MonitorPresentation.passed(passedUpstream) && MonitorPresentation.passed(p
       !MonitorPresentation.passed(failedUpstream) && MonitorPresentation.uptimePercent([]) == nil,
       "未采集、直连通过和任一路径失败保持正确语义")
 
+var cpaEntry = HistoryEntry(id: "crouter-ui-fixture", ts: 1, raw: "", format: "test",
+                            name: "CPA UI fixture", url: "https://fixture.invalid/v1", model: "fixture-chat",
+                            key: "sk-fixture", keyMasked: "sk-…", targets: ["cpa"], ccProviderID: nil,
+                            ccRenamedFrom: nil, ccRenamedTo: nil, cpaConfigPath: nil, status: "active",
+                            health: "proxy-ok", healthDetail: "CPA 链路未验证：CPA 管理 API 无法连接",
+                            healthAt: 20, viaCPAOk: true, viaCPAAt: 10)
+cpaEntry.modelProbeLog = cpaEntry.scopedProbePoints(["fixture-chat": ProbePoint(t: 20, ms: 1, ok: true)]).mapValues { [$0] }
+check(MonitorPresentation.cpaBadgeLabel(cpaEntry) == "CPA 待验证", "旧 CPA 成功不再制造与分组冲突的绿色徽章")
+check(cpaEntry.upstreamModelStatusLabel == "上游模型：1/1 通过", "上游模型实测结果独立展示")
+check(MonitorPresentation.cpaBadgeHelp(cpaEntry).contains("CPA 管理 API 无法连接"), "待验证徽章说明本轮跳过原因")
+check(VerifyPresentation.actionLabel == "真伪鉴定" && MonitorPresentation.refreshActionLabel == "可用性重测",
+      "无障碍按钮名称区分模型能力和可用性验证")
+check(VerifyPresentation.tooltip(entry: cpaEntry, latest: "旗舰级").contains("可用性与 CPA 链路请点"),
+      "真伪鉴定明确提示独立的可用性操作")
+cpaEntry.modelProbeLog = cpaEntry.scopedProbePoints(["fixture-chat": passedCPA]).mapValues { [$0] }
+check(MonitorPresentation.cpaBadgeLabel(cpaEntry) == "CPA ✓", "真实完整链路通过才展示 CPA 成功徽章")
+cpaEntry.modelProbeLog = cpaEntry.scopedProbePoints(["fixture-chat": failedCPA]).mapValues { [$0] }
+check(MonitorPresentation.cpaBadgeLabel(cpaEntry) == "CPA ⚠", "真实链路失败展示失败徽章")
+cpaEntry.targets = []
+check(MonitorPresentation.cpaBadgeLabel(cpaEntry) == nil, "非 CPA 目标不展示历史徽章")
+
 let view = NSHostingView(rootView: PanelView(state: AppState()))
 let window = MainWindow.make(contentView: view)
 check(!(window is NSPanel), "使用普通 NSWindow")

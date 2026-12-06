@@ -158,12 +158,31 @@ public final class CPAWriter {
     /// 每次导入都会弹一次「文稿」授权。
     public static let apiModePathPlaceholder = "(CPA 管理 API)"
 
-    public static func endpointInfo() -> CPAEndpoint? {
-        // 统一经 fetchConfigText 取配置文本:API 模式走管理 API(对 ~/Documents 下的
-        // config.yaml 零触碰 —— 2026-09-25 事故:v1.4.31 起启动对账调 endpointInfo,
-        // locateConfig 对 Documents 路径 stat,更新换签名使 TCC 授权作废后启动即弹窗)。
-        // 一份文本同时供 port 与 clientKey 解析,替代原先的两次独立文件读。
-        let text = fetchConfigText()
+    public static func endpointInfo() -> CPAEndpoint? { resolveEndpoint().endpoint }
+
+    /// 保留配置不可读与客户端 key 缺失的原因，避免探测静默跳过后仍展示旧 CPA 成功。
+    /// 错误只返回固定说明和 HTTP 状态码，不能把管理 API 响应或凭据写进健康日志。
+    public static func resolveEndpoint() -> (endpoint: CPAEndpoint?, unavailableReason: String?) {
+        let text: String?
+        var readFailure: String?
+        do {
+            text = try readConfigText()
+        } catch CPAAPIError.http(let code, _) {
+            text = nil
+            readFailure = code == 0 ? "CPA 管理 API 地址无效，请检查管理设置"
+                : "CPA 管理 API 返回 HTTP \(code)，请检查管理地址和密钥"
+        } catch {
+            text = nil
+            readFailure = CPAAPI.apiMode
+                ? "CPA 管理 API 无法连接，请确认 CPA 服务已启动且管理地址可达"
+                : "CPA 配置无法读取，请检查文件路径和读取权限"
+        }
+        let clientKey = LLMParser.clientKey(fromConfigText: text)
+        guard !clientKey.isEmpty else {
+            return (nil, readFailure ?? (text?.isEmpty == false
+                ? "CPA 配置缺少客户端 API Key（api-keys）"
+                : "未找到 CPA 配置，请检查 CPA 管理 API 或配置文件设置"))
+        }
         let port = ProcessInfo.processInfo.environment["KEYDROP_CPA_PORT"]
             ?? readPort(from: text)
             ?? "8317"
@@ -174,22 +193,19 @@ public final class CPAWriter {
         } else {
             baseURL = "http://\(host):\(port)"
         }
-        let clientKey = LLMParser.clientKey(fromConfigText: text)
-        guard !clientKey.isEmpty else { return nil }
-        return CPAEndpoint(baseURL: baseURL, clientKey: clientKey)
+        return (CPAEndpoint(baseURL: baseURL, clientKey: clientKey), nil)
     }
 
-    /// 读 CPA 配置文本的统一入口。API 模式走管理 API(path 参数被忽略,服务端用它
-    /// 自己的配置),对本地文件零触碰;文件模式 locateConfig+读文件(行为不变)。
-    static func fetchConfigText() -> String? {
+    /// API 模式始终只走管理 API；不可达时不能回读本地文件（避免 TCC 弹窗及配置串用）。
+    private static func readConfigText() throws -> String? {
         if CPAAPI.apiMode {
-            guard let text = try? CPAAPI.readConfigText(path: Prefs.shared.cpaConfigPath ?? ""),
-                  !text.isEmpty else { return nil }
-            return text
+            return try CPAAPI.readConfigText(path: Prefs.shared.cpaConfigPath ?? "")
         }
         guard let cfg = locateConfig() else { return nil }
-        return try? CPAAPI.readConfigText(path: cfg)
+        return try CPAAPI.readConfigText(path: cfg)
     }
+
+    static func fetchConfigText() -> String? { try? readConfigText() }
 
     /// 从配置文本解析顶层 port: 行(缩进行不算,防止误读嵌套段)。
     /// 值按空白切首个 token:`port: 8317 # 注释` 的行尾注释曾整串被当端口号,

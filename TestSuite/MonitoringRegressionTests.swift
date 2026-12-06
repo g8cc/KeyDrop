@@ -102,6 +102,58 @@ enum MonitoringRegressionTests {
     }
 
     static func run(_ h: Harness) {
+        h.runSuite("Monitoring.CPA unavailable config explains skipped probe") { t in
+            let env = try TestEnv("monitor-cpa-unavailable-config")
+            defer { env.cleanup() }
+            setenv("KEYDROP_LLM_KEY", "", 1)
+            let upstream = try MonitoringHTTPServer()
+            let core = Core()
+            var record = entry("cpa-unavailable-config", server: upstream)
+            record.models = [MonitoringHTTPServer.models[0]]
+            record.targets = ["cpa"]
+            record.viaCPAOk = true
+            record.viaCPAAt = 1
+            try core.history.append(record)
+            let done = DispatchSemaphore(value: 0)
+            core.scanHealth(staleAfter: 0) { _ in done.signal() }
+            t.expect(done.wait(timeout: .now() + 20) == .success, "配置缺失时扫描仍正常完成")
+            var saved = core.history.find(idPrefix: record.id)!
+            t.equal(saved.availability, .chainUnverified, "缺少链路证据保留待验证语义")
+            t.expect(saved.viaCPAOk == nil && saved.viaCPAAt == nil, "跳过 CPA 不能继续显示旧成功")
+            t.contains(saved.healthDetail ?? "", "CPA 链路未验证", "扫描说明本轮为什么没验证 CPA")
+            t.contains(saved.healthDetail ?? "", "配置", "说明缺失的配置")
+            _ = try core.refreshModels(entryIDPrefix: record.id, pickModels: { _ in record.models! })
+            saved = core.history.find(idPrefix: record.id)!
+            t.contains(saved.healthDetail ?? "", "CPA 链路未验证", "手动重测同样解释缺失证据")
+            t.expect(saved.modelProbeLog?[record.model!]?.last?.cpa == nil, "不能伪造新的 CPA 成功或失败采样")
+        }
+        h.runSuite("Monitoring.CPA management failure stays explicit without file fallback") { t in
+            let env = try TestEnv("monitor-cpa-management-failure")
+            defer { env.cleanup(); Prefs.shared.resetForTest() }
+            let upstream = try MonitoringHTTPServer()
+            let management = try MonitoringHTTPServer()
+            env.write("cpa-config.yaml", "port: 12345\napi-keys:\n  - sk-local-secret-fixture\n")
+            setenv("KEYDROP_LLM_KEY", "", 1)
+            Prefs.shared.cpaManagementKey = "management-secret-fixture"
+            Prefs.shared.cpaAPIBase = "http://127.0.0.1:\(management.port)"
+            let core = Core()
+            var record = entry("cpa-management-failure", server: upstream)
+            record.models = [MonitoringHTTPServer.models[0]]
+            record.targets = ["cpa"]
+            record.viaCPAOk = false
+            record.viaCPAAt = 1
+            try core.history.append(record)
+            let done = DispatchSemaphore(value: 0)
+            core.scanHealth(staleAfter: 0) { _ in done.signal() }
+            t.expect(done.wait(timeout: .now() + 20) == .success, "管理配置读取失败不阻塞上游验证")
+            let saved = core.history.find(idPrefix: record.id)!
+            t.equal(saved.availability, .chainUnverified, "未测 CPA 不能沿用历史失败")
+            t.equal(saved.upstreamModelStatus.passed, 1, "上游通过独立保留")
+            t.contains(saved.healthDetail ?? "", "CPA 管理 API 返回 HTTP 404", "说明管理 API 的具体错误类别")
+            t.expect(saved.viaCPAOk == nil && saved.viaCPAAt == nil, "没有本轮 CPA 结果时清除旧布尔状态")
+            t.expect(saved.modelProbeLog?[record.model!]?.last?.cpa == nil, "API 模式失败不能偷偷改读本地有效配置")
+            t.expect(!(saved.healthDetail ?? "").contains("secret-fixture"), "管理和客户端密钥不进入日志")
+        }
         h.runSuite("Monitoring.manual probe drops stale credentials") { t in
             let env = try TestEnv("monitor-manual-probe-stale-key")
             defer { env.cleanup() }
@@ -424,6 +476,31 @@ enum MonitoringRegressionTests {
             for model in MonitoringHTTPServer.models {
                 t.equal(saved.modelProbeLog?[model]?.last?.ok, false, "失败重测更新 \(model) 的监控点")
             }
+        }
+        h.runSuite("Monitoring.reconciliation preserves complete CPA evidence") { t in
+            let env = try TestEnv("monitor-cpa-reconciliation")
+            defer { env.cleanup() }
+            try CCSwitchWriterTests.createSchema(env)
+            let upstream = try MonitoringHTTPServer()
+            let cpa = try MonitoringHTTPServer()
+            env.write("cpa-config.yaml", "port: \(cpa.port)\napi-keys:\n  - sk-cpa-reconciliation-fixture\n")
+            let core = Core()
+            var record = entry("cpa-reconciliation", server: upstream)
+            record.models = [MonitoringHTTPServer.models[0]]
+            record.targets = ["ccswitch-codex", "cpa"]
+            record.ccProviderID = "fixture-provider-not-present"
+            record.healthAt = Date().timeIntervalSince1970
+            record.modelProbeLog = nil
+            try core.history.append(record)
+            let done = DispatchSemaphore(value: 0)
+            core.scanHealth(staleAfter: 3600) { _ in done.signal() }
+            t.expect(done.wait(timeout: .now() + 20) == .success, "对账完成，定时扫描因新鲜度跳过")
+            let saved = core.history.find(idPrefix: record.id)!
+            t.expect(saved.ccMissing == true, "确实经过 cc 对账")
+            t.equal(saved.modelProbeLog?[record.model!]?.last?.cpa, true, "对账新采样同样验证 CPA")
+            t.equal(saved.probeLog?.last?.cpa, true, "key 级新采样记录同一次链路结果")
+            t.equal(saved.currentCPAResult, true, "对账不会用上游采样抹掉完整链路状态")
+            t.expect(cpa.requestCount(for: record.model!) > 0, "确实请求 CPA，不能复制旧成功")
         }
         h.runSuite("Monitoring.reconciliation records model timeline before stale scan skips") { t in
             let env = try TestEnv("monitor-reconciliation")

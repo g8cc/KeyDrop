@@ -88,6 +88,7 @@ struct VerifyReportSheet: View {
 
 /// 真伪鉴定的展示语义(颜色映射与 tooltip),行视图与弹窗共用
 enum VerifyPresentation {
+    static let actionLabel = "真伪鉴定"
     /// 绿=实测旗舰级相符 · 黄=实测中端/基础级(疑似降级/替换) · 红=基础任务失败
     static func color(_ verdict: String?) -> Color? {
         guard let verdict, !verdict.isEmpty else { return nil }
@@ -109,6 +110,7 @@ enum VerifyPresentation {
             lines.append("尚未鉴定")
         }
         lines.append("绿=实测达旗舰级 · 黄=实测中端/基础级(疑似模型替换/降级) · 红=基础任务失败(网关异常或非模型响应)")
+        lines.append("鉴定结果只反映模型能力；可用性与 CPA 链路请点「可用性重测」验证")
         lines.append("点击打开鉴定面板(自动鉴定未测模型)")
         return lines.joined(separator: "\n")
     }
@@ -1115,6 +1117,18 @@ final class AppState: ObservableObject {
 
 /// 一个监控点同时记录上游和可选 CPA 链路；任一路径明确失败都不能算通过。
 enum MonitorPresentation {
+    static let refreshActionLabel = "可用性重测"
+
+    static func cpaBadgeLabel(_ entry: HistoryEntry) -> String? {
+        guard entry.cpaStatusLabel != nil else { return nil }
+        return entry.currentCPAResult.map { $0 ? "CPA ✓" : "CPA ⚠" } ?? "CPA 待验证"
+    }
+
+    static func cpaBadgeHelp(_ entry: HistoryEntry) -> String {
+        [entry.cpaStatusLabel, entry.displayHealthDetail,
+         "点击「可用性重测」重新验证上游和适用的 CPA 链路"].compactMap { $0 }.joined(separator: "\n")
+    }
+
     static func passed(_ point: ProbePoint) -> Bool { point.ok && point.cpa != false }
 
     static func uptimePercent(_ log: [ProbePoint]) -> Int? {
@@ -1163,15 +1177,13 @@ struct HistoryRow: View {
                     : Color.secondary.opacity(0.9))
                 .help("\(providerContext) · 最近一次通过的探测耗时 \(String(format: "%.0f", ms)) ms")
         }
-        if let ok = entry.viaCPAOk, entry.targets.contains("cpa") {
+        if let label = MonitorPresentation.cpaBadgeLabel(entry) {
             Text("·")
-            Text(ok ? "CPA ✓" : "CPA ⚠")
-                .foregroundStyle(ok
+            Text(label)
+                .foregroundStyle(entry.currentCPAResult == true
                     ? Color(red: 0.22, green: 0.58, blue: 0.40)
-                    : Color(red: 0.85, green: 0.55, blue: 0.15))
-                .help("\(providerContext) · " + (ok
-                    ? "最近一次 CPA 链路探测通过"
-                    : "最近一次 CPA 链路探测失败"))
+                    : Color.secondary)
+                .help("\(providerContext) · " + MonitorPresentation.cpaBadgeHelp(entry))
         }
         if let at = entry.healthAt {
             Text("·")
@@ -1299,7 +1311,7 @@ struct HistoryRow: View {
                                 )
                                 .help("\(providerContext) · 已同步到 DeepSeek Harness")
                         }
-                        if entry.viaCPAOk == false, entry.targets.contains("cpa") {
+                        if entry.currentCPAResult == false {
                             // 经 CPA 网关的真实链路探测失败:上游直连是通的,
                             // 但用户真实流量走的链路断了——行内可见而非只藏在 tooltip
                             Text("CPA 链路 ✗")
@@ -1320,7 +1332,7 @@ struct HistoryRow: View {
                     .lineLimit(1)
 
                     if !displayModels.isEmpty {
-                        Text(entry.modelStatus.label)
+                        Text(entry.upstreamModelStatusLabel)
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                         if let credentials = entry.credentialStatusLabel {
@@ -1380,6 +1392,7 @@ struct HistoryRow: View {
                             }
                             .buttonStyle(.borderless)
                             .disabled(verifyRunning || busy)
+                            .accessibilityLabel(VerifyPresentation.actionLabel)
                             .help(VerifyPresentation.tooltip(entry: entry, latest: verifyVerdict))
 
                             Menu {
@@ -1430,7 +1443,8 @@ struct HistoryRow: View {
                             }
                             .buttonStyle(.borderless)
                             .disabled(refreshing || busy)
-                            .help(refreshing ? "测试中…" : "重新测试并更新模型列表")
+                            .accessibilityLabel(MonitorPresentation.refreshActionLabel)
+                            .help(refreshing ? "测试中…" : "可用性重测：验证上游和适用的 CPA 链路，并更新模型列表")
 
                             Menu {
                                 Section("同步到…") {
@@ -1815,6 +1829,7 @@ struct HelpView: View {
                     }
                     section("健康探测与清理", icon: "heart") {
                         item("每小时自动探测。所选模型及适用的 CPA 链路通过后才进入「已验证可用」；部分失败或未验证会单列提示")
+                        item("行内 ↻ 是可用性重测；认证章是真伪鉴定，只评估模型能力。上游与 CPA 分别计数，待验证表示尚缺少完整实测证据")
                         item("监控格从左到右记录历史，右侧最新。历史红格保留，当前分组按最新实测判断")
                         item("失败记录可先刷新重试；批量删除仅处理当前筛选出的失败记录，并需确认")
                         item("单条删除:历史行垃圾桶图标;删除时自动还原被暂存的旧 provider")
@@ -2738,7 +2753,7 @@ struct PanelView: View {
                             }
                             if !unverified.isEmpty {
                                 historySectionHeader("待验证", count: unverified.count,
-                                                     detail: "模型或转发链路尚未验证，或需在指定客户端验证",
+                                                     detail: "缺少模型或转发链路实测；点行内 ↻ 可用性重测（真伪鉴定只测能力）",
                                                      expanded: $showUnverifiedArea)
                                 if showUnverifiedArea || searching {
                                     ForEach(unverified, id: \.id) { historyRow($0) }

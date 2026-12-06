@@ -177,8 +177,9 @@ public struct HistoryEntry: Codable {
         public let passed: Int
         public let failed: Int
         public var untested: Int { total - passed - failed }
-        public var label: String {
-            "模型：\(passed)/\(total) 通过" + (failed > 0 ? " · \(failed) 失败" : "")
+        public var label: String { label(for: "模型") }
+        public func label(for subject: String) -> String {
+            "\(subject)：\(passed)/\(total) 通过" + (failed > 0 ? " · \(failed) 失败" : "")
                 + (untested > 0 ? " · \(untested) 未验证" : "")
         }
     }
@@ -189,13 +190,59 @@ public struct HistoryEntry: Codable {
         let configured = configuredModels
         let scope = probeConfigurationID
         for model in configured {
-            guard let last = modelProbeLog?[model]?.max(by: { $0.t < $1.t }) else { continue }
-            guard last.configurationID == scope || (last.configurationID == nil && legacyProbeInvalidated != true) else { continue }
+            guard let last = latestCurrentProbe(for: model, scope: scope) else { continue }
             if !last.ok || (targets.contains("cpa") && last.cpa == false) { failed += 1 }
             else if targets.contains("cpa"), !Core.isNonChatModel(model), last.cpa == nil { continue }
             else { passed += 1 }
         }
         return ModelStatus(total: configured.count, passed: passed, failed: failed)
+    }
+
+    private func latestCurrentProbe(for model: String, scope: String) -> ProbePoint? {
+        guard let point = modelProbeLog?[model]?.max(by: { $0.t < $1.t }),
+              point.configurationID == scope ||
+                (point.configurationID == nil && legacyProbeInvalidated != true) else { return nil }
+        return point
+    }
+
+    /// 上游与转发链路分别展示；CPA 未采样不能抹掉已完成的上游验证。
+    public var upstreamModelStatus: ModelStatus {
+        let scope = probeConfigurationID
+        let points = configuredModels.compactMap { latestCurrentProbe(for: $0, scope: scope) }
+        return ModelStatus(total: configuredModels.count,
+                           passed: points.filter { $0.ok }.count,
+                           failed: points.filter { !$0.ok }.count)
+    }
+
+    public var upstreamModelStatusLabel: String {
+        upstreamModelStatus.label(for: targets.contains("cpa") ? "上游模型" : "模型")
+    }
+
+    public var cpaModelStatus: ModelStatus {
+        let models = targets.contains("cpa") ? configuredModels.filter { !Core.isNonChatModel($0) } : []
+        let scope = probeConfigurationID
+        let results = models.compactMap { latestCurrentProbe(for: $0, scope: scope)?.cpa }
+        return ModelStatus(total: models.count, passed: results.filter { $0 }.count,
+                           failed: results.filter { !$0 }.count)
+    }
+
+    /// 分组、徽章和提示共用当前配置的逐模型证据，不把旧条目级布尔值当作新实测。
+    public var currentCPAResult: Bool? {
+        guard targets.contains("cpa") else { return nil }
+        let status = cpaModelStatus
+        if status.failed > 0 { return false }
+        if status.total > 0 { return status.passed == status.total ? true : nil }
+        // 兼容旧的无模型记录；非 chat 模型无需 CPA chat 探测。
+        guard configuredModels.isEmpty, let at = viaCPAAt, at == healthAt else { return nil }
+        return viaCPAOk
+    }
+
+    public var cpaStatusLabel: String? {
+        guard targets.contains("cpa") else { return nil }
+        let status = cpaModelStatus
+        if status.total > 0 { return status.label(for: "CPA") }
+        guard configuredModels.isEmpty else { return nil }
+        return currentCPAResult.map { $0 ? "CPA 链路通过" : "CPA 链路失败" } ?? "CPA 链路待验证"
     }
 
     /// uptime 百分比(status page 行业指标):已采集周期中通过的占比。
@@ -238,10 +285,12 @@ public struct HistoryEntry: Codable {
         if let up = uptimePercent { bits.append("uptime \(up)%") }
         if let n = failStreak, n > 0 { bits.append("连续失败 \(n) 次，等待复测") }
         if !bits.isEmpty { lines.append(bits.joined(separator: " · ")) }
-        if !configuredModels.isEmpty { lines.append(modelStatus.label) }
-        if let cpa = viaCPAOk, targets.contains("cpa") {
-            let at = viaCPAAt.map { Self.shortTime($0) } ?? ""
-            lines.append("CPA 链路: \(cpa ? "✓ 正常" : "✗ 异常(上游 OK ≠ 经 8317 的真实链路 OK)")\(at.isEmpty ? "" : " · \(at)")")
+        if !configuredModels.isEmpty { lines.append(upstreamModelStatusLabel) }
+        if let label = cpaStatusLabel {
+            lines.append(label)
+            if let cpa = viaCPAOk, let at = viaCPAAt {
+                lines.append("最近一次 CPA 实测: \(cpa ? "通过" : "失败") · \(Self.shortTime(at))（仅代表当时已测模型）")
+            }
             lines.append("CPA 为模型路由验证，可能转发到其他同名上游；不代表每把池内 key 均通过")
         }
         for (target, error) in (targetSyncErrors ?? [:]).sorted(by: { $0.key < $1.key }) where targets.contains(target) {
@@ -329,7 +378,7 @@ public struct HistoryEntry: Codable {
         case "ok", "proxy-ok":
             if (failStreak ?? 0) > 0 { return .retry }
             guard healthAt != nil else { return .unverified }
-            if targets.contains("cpa"), viaCPAOk == false { return .chainError }
+            if currentCPAResult == false { return .chainError }
             let models = modelStatus
             if models.total > 0 {
                 if models.failed == models.total { return .error }
@@ -338,7 +387,7 @@ public struct HistoryEntry: Codable {
                 }
                 if models.passed < models.total { return .partial }
             }
-            if models.total == 0, targets.contains("cpa"), viaCPAOk == nil { return .chainUnverified }
+            if models.total == 0, targets.contains("cpa"), currentCPAResult == nil { return .chainUnverified }
             return health == "proxy-ok" ? .proxyAvailable : .available
         default: return .unverified
         }
@@ -958,7 +1007,7 @@ public final class HistoryStore {
 
     /// 只在被测配置仍有效时，合并对账产生的字段，保留同时发生的用户编辑。
     @discardableResult
-    func mergeCCReconciliation(tested: HistoryEntry, health: String, detail: String,
+    func mergeCCReconciliation(tested: HistoryEntry, probed: HistoryEntry,
                                authFailed: Bool, note: String, point: ProbePoint?,
                                modelPoints: [String: ProbePoint] = [:]) throws -> Bool {
         lock.lock()
@@ -968,9 +1017,10 @@ public final class HistoryStore {
             guard let i = _items.firstIndex(where: { $0.id == tested.id }) else { return false }
             let current = _items[i]
             guard Self.sameProbeConfiguration(current, tested),
+                  current.probeConfigurationID == tested.probeConfigurationID,
                   current.ccProviderID == tested.ccProviderID, current.targets == tested.targets,
                   current.ccMissing == tested.ccMissing, current.healthAt == tested.healthAt else { return false }
-            let now = point?.t ?? Date().timeIntervalSince1970
+            let now = probed.healthAt ?? point?.t ?? Date().timeIntervalSince1970
             var updated = current
             if authFailed {
                 updated.targets.removeAll { $0.hasPrefix("ccswitch") }
@@ -984,11 +1034,16 @@ public final class HistoryStore {
             if !(updated.note ?? "").components(separatedBy: "; ").contains(note) {
                 updated.note = [updated.note, note].compactMap { $0 }.joined(separator: "; ")
             }
-            updated.health = health
-            updated.healthDetail = detail
+            if updated.probeConfigurationID != probed.probeConfigurationID { updated.legacyProbeInvalidated = true }
+            updated.apiStyle = probed.apiStyle
+            updated.health = probed.health
+            updated.healthDetail = probed.healthDetail
             updated.healthAt = now
             updated.failStreak = nil
             updated.latencyMs = point?.ms
+            updated.viaCPAOk = probed.viaCPAOk
+            updated.viaCPAAt = probed.viaCPAAt
+            updated.poolProbeLog = Self.mergedPoolEvidence(current: current.poolProbeLog, incoming: probed.poolProbeLog, for: updated)
             updated.updatedAt = max(current.updatedAt ?? 0, now)
             if let point {
                 updated.probeLog = Array(((updated.probeLog ?? []) + [point]).suffix(30))

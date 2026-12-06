@@ -13,6 +13,56 @@ enum HistoryTests {
     }
 
     static func run(_ h: Harness) {
+        h.runSuite("History.CPA stale badge cannot contradict current upstream evidence") { t in
+            var e = entry("crouter-stale-cpa", ts: 1)
+            e.targets = ["cpa"]
+            e.model = "fixture-chat"
+            e.health = "proxy-ok"
+            e.healthAt = 20
+            e.viaCPAOk = false
+            e.viaCPAAt = 10
+            e.modelProbeLog = e.scopedProbePoints(["fixture-chat": ProbePoint(t: 20, ms: 2, ok: true)]).mapValues { [$0] }
+            t.equal(e.availability, .chainUnverified, "旧 CPA 失败不能冒充本轮失败")
+            e.viaCPAOk = true
+            t.equal(e.availability, .chainUnverified, "旧 CPA 成功也不能冒充本轮通过")
+            t.contains(e.richTooltip, "上游模型：1/1 通过", "上游实测成功不能显示为模型未验证")
+            t.contains(e.richTooltip, "CPA：0/1 通过 · 1 未验证", "单独说明仍缺少的链路证据")
+            t.expect(!e.richTooltip.contains("CPA 链路: ✓ 正常"), "历史成功不能显示为当前 CPA 正常")
+        }
+        h.runSuite("History.CPA presentation separates selected model evidence") { t in
+            var e = entry("cpa-evidence", ts: 1)
+            e.healthAt = 20
+            e.targets = ["cpa"]
+            e.models = ["chat-a", "chat-b", "gpt-image-2"]
+            func setPoints(_ points: [String: ProbePoint]) {
+                e.modelProbeLog = e.scopedProbePoints(points).mapValues { [$0] }
+            }
+            setPoints(["chat-a": ProbePoint(t: 20, ms: 1, ok: true, cpa: true),
+                       "chat-b": ProbePoint(t: 20, ms: 1, ok: true),
+                       "gpt-image-2": ProbePoint(t: 20, ms: 1, ok: true)])
+            t.equal(e.upstreamModelStatus.passed, 3, "三个上游模型均已通过")
+            t.equal(e.cpaModelStatus.total, 2, "生图模型不参与 CPA chat 统计")
+            t.equal(e.cpaModelStatus.passed, 1, "只计算真正通过的 CPA 模型")
+            t.expect(e.currentCPAResult == nil && !e.healthColor.ok, "部分链路没测不能整行标绿")
+            setPoints(["chat-a": ProbePoint(t: 20, ms: 1, ok: true, cpa: true),
+                       "chat-b": ProbePoint(t: 20, ms: 1, ok: true, cpa: false),
+                       "gpt-image-2": ProbePoint(t: 20, ms: 1, ok: true)])
+            e.viaCPAOk = true
+            t.equal(e.currentCPAResult, false, "逐模型失败优先于旧条目级成功")
+            t.equal(e.availability, .chainError, "已知链路失败明确归需关注")
+            t.equal(e.upstreamModelStatus.failed, 0, "链路失败不冒充上游模型失败")
+            e.models = ["chat-a", "gpt-image-2"]
+            t.equal(e.currentCPAResult, true, "取消失败模型后按当前选择判断")
+            t.expect(e.healthColor.ok, "当前选择的完整链路均通过后可用")
+            e.key = "sk-replaced-fixture"
+            t.expect(e.currentCPAResult == nil, "旧 key 的链路成功不证明新 key")
+            t.equal(e.upstreamModelStatus.untested, 2, "换 key 后旧上游采样也不再有效")
+            e.targets = []
+            t.expect(e.cpaStatusLabel == nil && e.currentCPAResult == nil, "移除 CPA 目标后不展示旧徽章")
+            e.targets = ["cpa"]
+            e.models = ["gpt-image-2"]
+            t.expect(e.cpaStatusLabel == nil, "纯非 chat 条目不要求 CPA chat 采样")
+        }
         h.runSuite("History.CPA untested routes are not fully available") { t in
             var e = entry("untested-cpa", ts: 1)
             e.healthAt = 10

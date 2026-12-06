@@ -496,7 +496,8 @@ enum AuditFixTests {
             t.contains(tip, "延迟 850ms")
             t.contains(tip, "uptime 100%")
             t.contains(tip, "连续失败 2 次")
-            t.contains(tip, "CPA 链路: ✗ 异常")
+            t.contains(tip, "CPA：0/2 通过 · 2 未验证")
+            t.contains(tip, "最近一次 CPA 实测: 失败")
             t.contains(tip, "真伪鉴定: 中端级")
             t.contains(tip, "cc-switch(Claude) · CPA · DeepSeek Harness")
         }

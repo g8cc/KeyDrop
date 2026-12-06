@@ -1524,15 +1524,19 @@ public final class Core {
                 } else {
                     note = "cc-switch provider 缺失(探测失败,key 状态未知);恢复后可手动重新导入"
                 }
-                let now = Date().timeIntervalSince1970
-                let point = test.reachabilityOnly ? nil : ProbePoint(
-                    t: now, ms: test.latencyMs,
-                    ok: health.health == "ok" || health.health == "proxy-ok")
+                var probed = e
+                if test.ok { probed.apiStyle = test.style }
+                probed.health = health.health
+                probed.healthDetail = health.detail
+                probed.healthAt = Date().timeIntervalSince1970
+                // 对账也会产生最新模型点，必须与手动/定时探测共用完整链路取证，
+                // 否则随后的新鲜度检查会跳过扫描，CPA 永远缺少本轮结果。
+                let evidence = self.recordProbeResult(test, for: &probed, persist: false)
                 do {
-                    guard try self.history.mergeCCReconciliation(tested: e, health: health.health,
-                                                                  detail: health.detail, authFailed: test.authFailed,
-                                                                  note: note, point: point,
-                                                                  modelPoints: e.scopedProbePoints(test.modelProbePoints(at: now))) else { return }
+                    guard try self.history.mergeCCReconciliation(tested: e, probed: probed,
+                                                                  authFailed: test.authFailed, note: note,
+                                                                  point: evidence.keyPoint,
+                                                                  modelPoints: evidence.modelPoints) else { return }
                     if test.authFailed || e.ccMissing != true {
                         outLock.lock()
                         out.append("同步: 「\(e.name ?? String(e.id.prefix(8)))」\(note)")
@@ -2427,7 +2431,7 @@ public final class Core {
         noteProxyWorked(needsProxy: test.needsProxy, used: px)
         if test.ok {
             let label = history.find(idPrefix: entryIDPrefix)?.availability.label ?? h.health
-            return "\(label): \(h.detail) (\(test.models.count) 个模型)"
+            return "\(label): \(updated.healthDetail ?? h.detail) (\(test.models.count) 个模型)"
         }
         return "✗ 不可用: \(test.detail)"
     }
@@ -2623,11 +2627,19 @@ public final class Core {
             entry.viaCPAAt = nil
             return [:]
         }
-        guard test.ok, !test.reachabilityOnly, !test.quotaExhausted,
-              let cpa = CPAWriter.endpointInfo() else { return [:] }
+        // 这是本轮结果，不能在跳过探测时沿用上一轮的成功/失败徽章。
+        entry.viaCPAOk = nil
+        entry.viaCPAAt = nil
+        guard test.ok, !test.reachabilityOnly, !test.quotaExhausted else { return [:] }
         let configured = Set(entry.configuredModels)
         let models = test.workingModels.filter { configured.contains($0) && !Self.isNonChatModel($0) }
         guard !models.isEmpty else { return [:] }
+        let resolution = CPAWriter.resolveEndpoint()
+        guard let cpa = resolution.endpoint else {
+            entry.healthDetail = (entry.healthDetail ?? "") + " | CPA 链路未验证：" +
+                (resolution.unavailableReason ?? "无法取得 CPA 端点配置")
+            return [:]
+        }
         let base = cpa.baseURL.hasSuffix("/v1") ? cpa.baseURL : cpa.baseURL + "/v1"
         var results: [String: Bool] = [:]
         for model in models {
