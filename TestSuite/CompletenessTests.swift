@@ -250,7 +250,8 @@ enum CompletenessTests {
             record.viaCPAOk = true; record.viaCPAAt = 1
             record.modelProbeLog = ["gpt-fixture": [ProbePoint(t: 1, ms: 1, ok: true, cpa: true)]]
             t.expect(!record.healthColor.ok, "只实测首个凭据不能把整个池标为通过")
-            t.contains(record.availability.label, "凭据", "列表直接说明验证粒度")
+            t.equal(record.availability, .unverified, "没有池成员证据时归待验证，不能宣称部分可用")
+            t.contains(record.credentialStatusLabel ?? "", "凭据", "列表独立说明凭据验证粒度")
         }
         h.runSuite("Completeness.pool rotates through every credential and recovers") { t in
             let env = try TestEnv("completeness-pool-rotation"); defer { env.cleanup() }
@@ -331,10 +332,17 @@ enum CompletenessTests {
             func point(_ time: TimeInterval, _ ok: Bool) -> ProbePoint {
                 record.scopedProbePoints(["gpt-fixture": ProbePoint(t: time, ms: 1, ok: ok)])["gpt-fixture"]!
             }
+            func credential(_ time: TimeInterval, _ ok: Bool) -> CredentialProbePoint {
+                let result = APITestResult(ok: ok, style: "openai", models: [], detail: "fixture", authFailed: !ok)
+                return CredentialProbePoint(result: result, models: record.configuredModels,
+                                            configurationID: record.probeConfigurationID, at: time)
+            }
             record.poolProbeLog = [secondID: ["gpt-fixture": point(1, true)]]
+            record.credentialProbeLog = [secondID: credential(1, true)]
             try store.append(record)
             var newer = record
             newer.poolProbeLog = [secondID: ["gpt-fixture": point(3, false)]]
+            newer.credentialProbeLog = [secondID: credential(3, false)]
             try store.mergePoolEvidence([newer])
             try store.mergeHealth([record], at: 2)
             t.equal(store.find(idPrefix: record.id)?.poolProbeLog?[secondID]?["gpt-fixture"]?.t, 3, "旧健康扫描不能覆盖更新的池采样")
@@ -344,11 +352,20 @@ enum CompletenessTests {
             try store.update(staleEdit)
             t.equal(store.find(idPrefix: record.id)?.poolProbeLog?[secondID]?["gpt-fixture"]?.t, 3, "旧编辑快照保留最新池采样")
             t.equal(store.find(idPrefix: record.id)?.note, staleEdit.note, "普通编辑仍然保存")
+            t.equal(store.find(idPrefix: record.id)?.credentialProbeLog?[secondID]?.t, 3, "旧健康和编辑快照保留最新凭据级证据")
             var external = newer
             external.poolProbeLog = [secondID: ["gpt-fixture": point(4, false)]]
+            external.credentialProbeLog = [secondID: credential(4, false)]
             try HistoryStore().mergePoolEvidence([external])
             try store.update(staleEdit)
             t.equal(HistoryStore().find(idPrefix: record.id)?.poolProbeLog?[secondID]?["gpt-fixture"]?.t, 4, "跨进程编辑也保留最新池采样")
+            let loaded = HistoryStore().find(idPrefix: record.id)!
+            t.equal(loaded.credentialProbeLog?[secondID]?.t, 4, "跨进程编辑与重启保留凭据级失败")
+            var changed = loaded
+            changed.poolKeys = ["sk-merge-rotated", "sk-merge-second"]
+            try store.update(changed)
+            try store.mergePoolEvidence([external])
+            t.equal(store.find(idPrefix: record.id)?.credentialStatus.failed, 0, "配置变化后拒绝整份旧凭据实测")
         }
         h.runSuite("Completeness.discovered protocol invalidates legacy evidence") { t in
             let env = try TestEnv("completeness-protocol-evidence"); defer { env.cleanup() }

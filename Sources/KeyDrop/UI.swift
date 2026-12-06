@@ -1331,13 +1331,16 @@ struct HistoryRow: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
 
+                    if let credentials = entry.credentialStatusLabel {
+                        Text(credentials).font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
+                    if let modelListStatus = entry.modelListStatusLabel {
+                        Text(modelListStatus).font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
                     if !displayModels.isEmpty {
                         Text(entry.upstreamModelStatusLabel)
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
-                        if let credentials = entry.credentialStatusLabel {
-                            Text(credentials).font(.system(size: 10)).foregroundStyle(.secondary)
-                        }
                         // 每个模型一行:模型名(点击复制)+ 右侧该模型的监控格条
                         VStack(alignment: .leading, spacing: 4) {
                             ForEach(displayModels, id: \.self) { m in
@@ -2745,7 +2748,7 @@ struct PanelView: View {
                             }
                             if !attention.isEmpty {
                                 historySectionHeader("需关注", count: attention.count,
-                                                     detail: "部分模型失败、CPA 链路异常或待复测",
+                                                     detail: "已有部分实测通过，或存在模型/凭据、CPA 链路、目标同步异常；展开查看每条具体原因",
                                                      expanded: $showAttentionArea)
                                 if showAttentionArea || searching {
                                     ForEach(attention, id: \.id) { historyRow($0) }
@@ -2753,7 +2756,7 @@ struct PanelView: View {
                             }
                             if !unverified.isEmpty {
                                 historySectionHeader("待验证", count: unverified.count,
-                                                     detail: "缺少模型或转发链路实测；点行内 ↻ 可用性重测（真伪鉴定只测能力）",
+                                                     detail: "缺少模型、凭据或转发链路实测；点行内 ↻ 可用性重测（真伪鉴定只测能力）",
                                                      expanded: $showUnverifiedArea)
                                 if showUnverifiedArea || searching {
                                     ForEach(unverified, id: \.id) { historyRow($0) }

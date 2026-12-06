@@ -1826,14 +1826,14 @@ public final class Core {
             // ② 超期已删 → 审计桩(计龄:deletedAt 缺失的历史条目回退 healthAt/ts)
             if e.status == "deleted" {
                 let age = e.deletedAt ?? e.healthAt ?? e.ts
-                if age < cutoff, e.key != nil || e.poolKeys != nil || e.probeLog != nil || e.modelProbeLog != nil || e.poolProbeLog != nil
+                if age < cutoff, e.key != nil || e.poolKeys != nil || e.probeLog != nil || e.modelProbeLog != nil || e.poolProbeLog != nil || e.credentialProbeLog != nil
                     || e.raw != "archived" {
                     e.key = nil
                     e.poolKeys = nil
                     e.raw = "archived"
                     e.probeLog = nil
                     e.modelProbeLog = nil
-                    e.poolProbeLog = nil
+                    e.poolProbeLog = nil; e.credentialProbeLog = nil
                     e.targetSyncErrors = nil
                     e.healthDetail = nil
                     e.latencyMs = nil
@@ -2096,6 +2096,7 @@ public final class Core {
                     merged.modelProbeLog = local.modelProbeLog
                     merged.probeLog = local.probeLog
                     merged.poolProbeLog = local.poolProbeLog
+                    merged.credentialProbeLog = local.credentialProbeLog
                     // targets 是【本机产物事实】:整条取远端曾丢掉本机独有的标签
                     // (如本机同步过 DSH 而维护者没有)。取并集,顺序 = 本机优先。
                     // 必须迭代 local.targets:merged 初始 = e(远端),对 e 求差永假
@@ -2132,7 +2133,7 @@ public final class Core {
             e.health = nil; e.healthAt = nil
             e.viaCPAOk = nil; e.viaCPAAt = nil
             e.modelProbeLog = nil; e.probeLog = nil
-            e.poolProbeLog = nil
+            e.poolProbeLog = nil; e.credentialProbeLog = nil
             e.ccMissing = nil
             if try history.appendDedupByKey(e) != nil {
                 skippedSameKey += 1
@@ -2660,17 +2661,24 @@ public final class Core {
         guard entry.isCredentialPool, keys.count > 1, let url = entry.url else { return }
         let validIDs = Set(keys.map(HistoryEntry.credentialID))
         var log = (entry.poolProbeLog ?? [:]).filter { validIDs.contains($0.key) }
+        let scope = entry.probeConfigurationID
+        var credentials = (entry.credentialProbeLog ?? [:]).filter { validIDs.contains($0.key) }
         func merge(_ key: String, _ result: APITestResult) {
             guard !result.skippedForCooldown else { return }
             let id = HistoryEntry.credentialID(key)
+            credentials[id] = CredentialProbePoint(result: result, models: entry.configuredModels,
+                                                    configurationID: scope, at: at)
             var points = log[id] ?? [:]
             for (model, point) in entry.scopedProbePoints(result.modelProbePoints(at: at)) { points[model] = point }
             log[id] = points
         }
         merge(keys[0], primary)
-        let scope = entry.probeConfigurationID
         func lastTime(_ key: String) -> TimeInterval {
             let points = log[HistoryEntry.credentialID(key)] ?? [:]
+            if entry.configuredModels.isEmpty {
+                guard let point = credentials[HistoryEntry.credentialID(key)], point.configurationID == scope else { return 0 }
+                return point.t
+            }
             return entry.configuredModels.map { model in
                 guard let point = points[model], point.configurationID == scope else { return 0 }
                 return point.t
@@ -2689,6 +2697,7 @@ public final class Core {
             if !result.skippedForCooldown { break }
         }
         entry.poolProbeLog = log
+        entry.credentialProbeLog = credentials
     }
 
     /// 所有手动重测分支共享监控落盘,包括失败和改选后的第二次探测。

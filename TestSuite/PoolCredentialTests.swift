@@ -3,6 +3,95 @@ import KeyDropCore
 
 enum PoolCredentialTests {
     static func run(_ h: Harness) {
+        h.runSuite("PoolAudit.empty models must not hide rejected credentials") { t in
+            var record = HistoryTests.entry("pool-empty-models-rejected", ts: 1)
+            record.format = "cpa-multikey"; record.key = nil
+            record.poolKeys = ["sk-pool-invalid111", "sk-pool-invalid222", "sk-pool-invalid333"]
+            record.model = nil; record.models = nil
+            record.health = "dead"; record.healthAt = 20
+            record.modelProbeLog = ["old-model": [ProbePoint(t: 1, ms: 1, ok: true)]]
+            t.equal(record.availability, .dead, "空模型列表不能用凭据未测掩盖当前认证失败")
+            let sections = HistorySections([record])
+            t.equal(sections.dead.count, 1, "认证拒绝进入探测失败区")
+            t.equal(sections.attention.count, 0, "没有可用证据不能混入部分可用的需关注区")
+            record.health = "ok"
+            t.equal(record.availability, .unverified, "既无模型也无凭据证据时归待验证")
+        }
+        h.runSuite("PoolAudit.model-less failures rotate and persist for every credential") { t in
+            for mode in 0..<3 {
+                let env = try TestEnv("pool-audit-no-model-evidence-\(mode)"); defer { env.cleanup() }
+                let upstream = try MockHTTPServer(mode: .selectiveAuth)
+                let core = Core()
+                var record = HistoryTests.entry("pool-no-model-evidence-\(mode)", ts: 1)
+                record.url = "http://127.0.0.1:\(upstream.port)/v1"
+                record.format = "cpa-multikey"; record.key = nil
+                record.poolKeys = ["sk-pool-invalid111", "sk-pool-invalid222", "sk-pool-invalid333"]
+                record.model = nil; record.models = nil; record.targets = []; record.healthAt = nil
+                try core.history.append(record)
+                func probe() throws {
+                    if mode == 0 { _ = try core.testEntry(entryIDPrefix: record.id) }
+                    else if mode == 1 { _ = try? core.refreshModels(entryIDPrefix: record.id) }
+                    else {
+                        let done = DispatchSemaphore(value: 0)
+                        core.scanHealth(staleAfter: 0) { _ in done.signal() }
+                        t.expect(done.wait(timeout: .now() + 25) == .success, "池扫描完成")
+                    }
+                }
+                try probe()
+                guard let first = core.history.find(idPrefix: record.id) else {
+                    return t.expect(false, "mode \(mode) 保留目标记录")
+                }
+                t.equal(first.credentialStatus.failed, 2, "无模型名的认证失败仍是两把凭据的真实失败证据")
+                t.equal(first.credentialStatus.untested, 1, "只有尚未请求的成员算未验证")
+                try probe()
+                guard let saved = HistoryStore().find(idPrefix: record.id) else {
+                    return t.expect(false, "mode \(mode) 重启保留目标记录")
+                }
+                t.equal(saved.credentialStatus.failed, 3, "空模型池按凭据采样时间轮换到第三把")
+                t.equal(saved.credentialStatus.untested, 0, "全池实际认证失败不再显示未完成验证")
+                t.expect(saved.configuredModels.isEmpty, "失败不能伪造模型列表")
+                t.equal(saved.availability, .dead, "整池被拒绝不显示部分可用")
+            }
+        }
+        h.runSuite("PoolAudit.credential evidence respects freshness selection and reachability") { t in
+            var record = HistoryTests.entry("pool-summary-evidence", ts: 1)
+            record.format = "cpa-multikey"; record.key = nil
+            record.poolKeys = ["sk-summary-first", "sk-summary-second"]
+            record.model = "chat-a"; record.models = ["chat-a"]; record.targets = []
+            record.healthAt = 5
+            let first = HistoryEntry.credentialID(record.poolKeys![0])
+            let second = HistoryEntry.credentialID(record.poolKeys![1])
+            let points = record.scopedProbePoints(["chat-a": ProbePoint(t: 2, ms: 1, ok: true)])
+            record.poolProbeLog = [first: points, second: points]
+            func result(_ ok: Bool, auth: Bool = false, reachable: Bool = false) -> APITestResult {
+                APITestResult(ok: ok, style: "openai", models: [], detail: "fixture", authFailed: auth, reachabilityOnly: reachable)
+            }
+            func summary(_ time: TimeInterval, _ response: APITestResult, models: [String] = ["chat-a"]) -> CredentialProbePoint {
+                CredentialProbePoint(result: response, models: models, configurationID: record.probeConfigurationID, at: time)
+            }
+            record.credentialProbeLog = [first: summary(3, result(false, auth: true))]
+            t.equal(record.credentialStatus.failed, 1, "新认证失败优先于旧模型成功")
+            t.equal(record.availability, .poolPartial, "另一个成员有真实成功才归部分通过")
+            record.health = "dead"
+            t.equal(record.availability, .poolPartial, "首凭据失败不抹掉其他成员的通过证据")
+            record.credentialProbeLog = [first: summary(1, result(false, auth: true))]
+            t.equal(record.credentialStatus.passed, 2, "旧认证失败不能覆盖新模型成功")
+            record.credentialProbeLog = [first: summary(3, result(false), models: ["chat-old"])]
+            t.equal(record.credentialStatus.passed, 2, "改选模型后不沿用其他模型的失败")
+            record.model = nil; record.models = nil; record.poolProbeLog = nil
+            record.health = "ok"
+            record.credentialProbeLog = [first: summary(4, result(true, reachable: true), models: [])]
+            t.equal(record.credentialStatus.passed, 0, "公共目录可达不等于凭据通过模型验证")
+            t.equal(record.availability, .unverified, "仅可达不能假装部分可用")
+            record.credentialProbeLog = [first: summary(5, result(false, auth: true), models: [])]
+            record.poolKeys = ["sk-summary-rotated", "sk-summary-second"]
+            t.equal(record.credentialStatus.failed, 0, "轮换凭据后不沿用旧配置的失败")
+            t.contains(record.modelListStatusLabel ?? "", "尚未配置", "空模型区说明下一步")
+            record.health = "dead"
+            t.contains(record.modelListStatusLabel ?? "", "拒绝认证", "明确模型列表缺失原因")
+            record.model = "chat-new"
+            t.expect(record.modelListStatusLabel == nil, "已有模型不显示空目录说明")
+        }
         h.runSuite("PoolAudit.failed CPA rotation retains original pool ownership") { t in
             let env = try TestEnv("pool-audit-failed-cpa-rotation")
             defer { env.cleanup() }

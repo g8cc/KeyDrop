@@ -17,6 +17,25 @@ public struct ProbePoint: Codable, Equatable {
     }
 }
 
+/// 凭据级实测与模型级实测分开保存：认证拒绝时可能根本拿不到模型名。
+public struct CredentialProbePoint: Codable, Equatable {
+    public var t: TimeInterval
+    public var ok: Bool
+    public var authFailed: Bool
+    public var reachabilityOnly: Bool
+    public var models: [String]
+    public var configurationID: String
+
+    public init(result: APITestResult, models: [String], configurationID: String, at: TimeInterval) {
+        t = at
+        ok = result.ok && !result.quotaExhausted && !result.chatDegraded
+        authFailed = result.authFailed
+        reachabilityOnly = result.reachabilityOnly
+        self.models = models.filter { !Core.isNonChatModel($0) }
+        self.configurationID = configurationID
+    }
+}
+
 public struct HistoryEntry: Codable {
     private enum CodingKeys: String, CodingKey {
         case id, ts, raw, format, name, url, model, models, key, keyMasked, targets
@@ -32,7 +51,7 @@ public struct HistoryEntry: Codable {
         case latencyMs, failStreak, viaCPAOk, viaCPAAt
         case probeLog
         case modelProbeLog
-        case apiStyle, poolKeys, legacyProbeInvalidated, magpieDestinationID, targetSyncErrors, poolProbeLog
+        case apiStyle, poolKeys, legacyProbeInvalidated, magpieDestinationID, targetSyncErrors, poolProbeLog, credentialProbeLog
     }
 
     public var id: String
@@ -51,6 +70,8 @@ public struct HistoryEntry: Codable {
     public var legacyProbeInvalidated: Bool? = nil
     /// 每个池成员各模型的最新实测；索引是凭据摘要。
     public var poolProbeLog: [String: [String: ProbePoint]]? = nil
+    /// 凭据摘要 → 最新请求结果；不依赖模型目录，不保存密钥明文。
+    public var credentialProbeLog: [String: CredentialProbePoint]? = nil
 
     public var isCredentialPool: Bool { poolKeys != nil || format == "cpa-multikey" }
 
@@ -150,9 +171,16 @@ public struct HistoryEntry: Codable {
         let models = configuredModels.filter { !Core.isNonChatModel($0) }
         var passed = 0, failed = 0
         for key in keys {
-            let points = poolProbeLog?[Self.credentialID(key)] ?? [:]
+            let id = Self.credentialID(key)
+            let points = poolProbeLog?[id] ?? [:]
             let current = models.compactMap { points[$0] }.filter { $0.configurationID == scope }
-            if current.contains(where: { !$0.ok }) { failed += 1 }
+            let summary = credentialProbeLog?[id]
+            // 新认证失败必须盖过旧模型成功；模型变更不能沿用别的模型的失败。
+            if let summary, summary.configurationID == scope, !summary.ok, !summary.reachabilityOnly,
+               summary.authFailed || Set(summary.models) == Set(models),
+               summary.t >= (current.map(\.t).max() ?? -.infinity) {
+                failed += 1
+            } else if current.contains(where: { !$0.ok }) { failed += 1 }
             else if !models.isEmpty, current.count == models.count { passed += 1 }
         }
         return ModelStatus(total: keys.count, passed: passed, failed: failed)
@@ -161,7 +189,17 @@ public struct HistoryEntry: Codable {
     public var credentialStatusLabel: String? {
         guard isCredentialPool, credentialKeys.count > 1 else { return nil }
         let status = credentialStatus
-        return "凭据：\(status.passed)/\(status.total) 通过 · \(status.failed) 失败 · \(status.untested) 未完成验证"
+        return "凭据：\(status.passed)/\(status.total) 通过 · \(status.failed) 失败 · \(status.untested) 未验证"
+    }
+
+    /// 空模型区必须说明原因，不能把未配置误读为目录已验证通过。
+    public var modelListStatusLabel: String? {
+        guard configuredModels.isEmpty else { return nil }
+        switch health {
+        case "dead": return "模型列表：未获取（接口拒绝认证，请更新凭据后重测）"
+        case "err": return "模型列表：未获取（最近探测失败，请重测或手动填写）"
+        default: return "模型列表：尚未配置，请重测获取或手动填写"
+        }
     }
 
     /// 默认模型也属于当前配置；空 models 数组不能遮住它。保序去重供探测和 UI 共用。
@@ -297,6 +335,7 @@ public struct HistoryEntry: Codable {
             lines.append("\(target) 同步待重试：\(error)")
         }
         if let credentialStatusLabel { lines.append(credentialStatusLabel) }
+        if let modelListStatusLabel { lines.append(modelListStatusLabel) }
         if ccMissing == true { lines.append("⚠ cc-switch 中 provider 已缺失但 key 可用,可点行内 ↺ 重新导入") }
         if let vv = verifyVerdicts, !vv.isEmpty {
             let parts = vv.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }
@@ -353,7 +392,7 @@ public struct HistoryEntry: Codable {
             case .chainError: return "上游通过，最近一次 CPA 链路探测失败"
             case .chainUnverified: return "上游通过，CPA 链路待验证"
             case .syncError: return "目标配置同步失败，需重试"
-            case .poolPartial: return "凭据池尚未全部验证通过"
+            case .poolPartial: return "部分凭据通过，其余失败或未验证"
             case .dead: return "接口拒绝认证"
             case .dshOnly: return "DSH 专用，请在 DSH 内验证"
             case .inactive: return "记录已停用"
@@ -367,8 +406,17 @@ public struct HistoryEntry: Codable {
         if (targetSyncErrors ?? [:]).keys.contains(where: { targets.contains($0) }) { return .syncError }
         if isCredentialPool, credentialKeys.count > 1 {
             let credentials = credentialStatus
-            if credentials.failed == credentials.total { return .error }
-            if credentials.passed < credentials.total { return .poolPartial }
+            if credentials.passed > 0, credentials.passed < credentials.total { return .poolPartial }
+            if credentials.passed == 0 {
+                // 没有任何成员通过时，认证/额度/网络失败优先，不能归为部分可用。
+                switch health {
+                case "dead": return .dead
+                case "err": return .error
+                case "quota": return .quota
+                case "reachable": return credentials.failed > 0 ? .error : .reachable
+                default: return credentials.failed > 0 ? .error : .unverified
+                }
+            }
         }
         switch health {
         case "dead": return .dead
@@ -481,6 +529,7 @@ public struct HistoryEntry: Codable {
         magpieDestinationID = try c.decodeIfPresent(String.self, forKey: .magpieDestinationID)
         targetSyncErrors = try c.decodeIfPresent([String: String].self, forKey: .targetSyncErrors)
         poolProbeLog = try c.decodeIfPresent([String: [String: ProbePoint]].self, forKey: .poolProbeLog)
+        credentialProbeLog = try c.decodeIfPresent([String: CredentialProbePoint].self, forKey: .credentialProbeLog)
         keyMasked = try c.decode(String.self, forKey: .keyMasked)
         targets = try c.decode([String].self, forKey: .targets)
         ccProviderID = try c.decodeIfPresent(String.self, forKey: .ccProviderID)
@@ -526,6 +575,7 @@ public struct HistoryEntry: Codable {
         try c.encodeIfPresent(magpieDestinationID, forKey: .magpieDestinationID)
         try c.encodeIfPresent(targetSyncErrors, forKey: .targetSyncErrors)
         try c.encodeIfPresent(poolProbeLog, forKey: .poolProbeLog)
+        try c.encodeIfPresent(credentialProbeLog, forKey: .credentialProbeLog)
         try c.encode(keyMasked, forKey: .keyMasked)
         try c.encode(targets, forKey: .targets)
         try c.encodeIfPresent(ccProviderID, forKey: .ccProviderID)
@@ -878,6 +928,7 @@ public final class HistoryStore {
             merged.probeLog = _items[i].probeLog
             merged.modelProbeLog = _items[i].modelProbeLog
             merged.poolProbeLog = Self.mergedPoolEvidence(current: _items[i].poolProbeLog, incoming: e.poolProbeLog, for: merged)
+            merged.credentialProbeLog = Self.mergedCredentialEvidence(current: _items[i].credentialProbeLog, incoming: e.credentialProbeLog, for: merged)
             let previous = _items[i]
             _items[i] = merged
             do { try saveLockedNoFlock(dirtyIDs: [e.id]) }
@@ -954,6 +1005,7 @@ public final class HistoryStore {
             merged.probeLog = _items[i].probeLog
             merged.modelProbeLog = _items[i].modelProbeLog
             merged.poolProbeLog = Self.mergedPoolEvidence(current: current.poolProbeLog, incoming: e.poolProbeLog, for: merged)
+            merged.credentialProbeLog = Self.mergedCredentialEvidence(current: current.credentialProbeLog, incoming: e.credentialProbeLog, for: merged)
             let previous = current
             _items[i] = merged
             do { try saveLockedNoFlock(dirtyIDs: [e.id]) }
@@ -990,6 +1042,22 @@ public final class HistoryStore {
                     if let old = log[key]?[model], old.t >= point.t { continue }
                     log[key, default: [:]][model] = point
                 }
+            }
+        }
+        return log
+    }
+
+    private static func mergedCredentialEvidence(current: [String: CredentialProbePoint]?,
+                                                 incoming: [String: CredentialProbePoint]?,
+                                                 for entry: HistoryEntry) -> [String: CredentialProbePoint]? {
+        guard current != nil || incoming != nil else { return nil }
+        let scope = entry.probeConfigurationID
+        let validIDs = Set(entry.credentialKeys.map(HistoryEntry.credentialID))
+        var log: [String: CredentialProbePoint] = [:]
+        for source in [current, incoming] {
+            for (key, point) in source ?? [:] where validIDs.contains(key) && point.configurationID == scope {
+                if let old = log[key], old.t >= point.t { continue }
+                log[key] = point
             }
         }
         return log
@@ -1044,6 +1112,7 @@ public final class HistoryStore {
             updated.viaCPAOk = probed.viaCPAOk
             updated.viaCPAAt = probed.viaCPAAt
             updated.poolProbeLog = Self.mergedPoolEvidence(current: current.poolProbeLog, incoming: probed.poolProbeLog, for: updated)
+            updated.credentialProbeLog = Self.mergedCredentialEvidence(current: current.credentialProbeLog, incoming: probed.credentialProbeLog, for: updated)
             updated.updatedAt = max(current.updatedAt ?? 0, now)
             if let point {
                 updated.probeLog = Array(((updated.probeLog ?? []) + [point]).suffix(30))
@@ -1087,6 +1156,7 @@ public final class HistoryStore {
                 _items[i].viaCPAOk = e.viaCPAOk
                 _items[i].viaCPAAt = e.viaCPAAt
                 _items[i].poolProbeLog = Self.mergedPoolEvidence(current: _items[i].poolProbeLog, incoming: e.poolProbeLog, for: _items[i])
+                _items[i].credentialProbeLog = Self.mergedCredentialEvidence(current: _items[i].credentialProbeLog, incoming: e.credentialProbeLog, for: _items[i])
                 _items[i].updatedAt = max(_items[i].updatedAt ?? 0, at)
                 if e.health != "reachable" {
                     let pt = ProbePoint(t: at, ms: e.latencyMs,
@@ -1126,20 +1196,13 @@ public final class HistoryStore {
                 guard let i = _items.firstIndex(where: { $0.id == entry.id }),
                       Self.sameProbeConfiguration(_items[i], entry),
                       _items[i].probeConfigurationID == entry.probeConfigurationID else { continue }
-                let scope = _items[i].probeConfigurationID
-                let validIDs = Set(_items[i].credentialKeys.map(HistoryEntry.credentialID))
-                var log = _items[i].poolProbeLog ?? [:]
-                var changed = false
-                for (key, models) in entry.poolProbeLog ?? [:] where validIDs.contains(key) {
-                    for (model, point) in models where point.configurationID == scope {
-                        if let old = log[key]?[model], old.configurationID == scope, old.t >= point.t { continue }
-                        log[key, default: [:]][model] = point
-                        changed = true
-                    }
-                }
-                guard changed else { continue }
+                let log = Self.mergedPoolEvidence(current: _items[i].poolProbeLog, incoming: entry.poolProbeLog, for: _items[i])
+                let credentials = Self.mergedCredentialEvidence(current: _items[i].credentialProbeLog,
+                                                               incoming: entry.credentialProbeLog, for: _items[i])
+                guard log != _items[i].poolProbeLog || credentials != _items[i].credentialProbeLog else { continue }
                 previous.append((i, _items[i]))
                 _items[i].poolProbeLog = log
+                _items[i].credentialProbeLog = credentials
                 _items[i].updatedAt = Date().timeIntervalSince1970
             }
             guard !previous.isEmpty else { return }
@@ -1176,6 +1239,7 @@ public final class HistoryStore {
             updated.viaCPAOk = tested.viaCPAOk
             updated.viaCPAAt = tested.viaCPAAt
             updated.poolProbeLog = Self.mergedPoolEvidence(current: current.poolProbeLog, incoming: tested.poolProbeLog, for: updated)
+            updated.credentialProbeLog = Self.mergedCredentialEvidence(current: current.credentialProbeLog, incoming: tested.credentialProbeLog, for: updated)
             updated.updatedAt = max(current.updatedAt ?? 0, at)
 
             if var point = keyPoint {
