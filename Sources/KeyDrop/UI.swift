@@ -130,6 +130,8 @@ final class AppState: ObservableObject {
     @Published var statusText = ""
     @Published var statusOK = true
     @Published var historyVersion = 0
+    @Published var historyQuery = ""
+    @Published var historyFilter: HistorySections.Filter = .all
     @Published var refreshingID: String?
     @Published var isBusy = false
     @Published var busyLabel = ""
@@ -343,9 +345,8 @@ final class AppState: ObservableObject {
                 }
             }
             input = ""
-            highlightID = nil
             setStatus(outcome.lines.joined(separator: "\n"), ok: outcome.ok)
-            historyVersion += 1
+            revealHistoryEntry(outcome.entry.id)
             notify(summary: outcome.ok ? "KeyDrop 添加成功" : "KeyDrop 部分失败",
                    body: outcome.lines.joined(separator: "\n"))
         } catch where error is CancellationError || operation.isCancelled {
@@ -354,8 +355,7 @@ final class AppState: ObservableObject {
             let msg = error.localizedDescription
             AppLog.error("导入失败: \(msg)")
             if case ParseError.duplicate(let id, _) = error {
-                highlightID = id
-                highlightPulse += 1
+                revealHistoryEntry(id)
                 setStatus("失败: \(msg)", ok: false)
             } else if msg.contains("已取消") {
                 setStatus("已取消", ok: true)
@@ -431,6 +431,16 @@ final class AppState: ObservableObject {
             clashPreviewProxies = []
             clashSelected = []
         }
+    }
+
+    /// 导入成功、部分成功及重复导入共用定位逻辑，避免被旧搜索或状态筛选隐藏。
+    @MainActor
+    func revealHistoryEntry(_ id: String) {
+        historyQuery = ""
+        historyFilter = .all
+        historyVersion += 1
+        highlightID = id
+        highlightPulse += 1
     }
 
     /// 节点能不能真正写进 Clash 配置:缺 server/port/uuid 任一项都会被 ClashWriter 拒
@@ -514,10 +524,10 @@ final class AppState: ObservableObject {
                     )
                     try Core.shared.history.append(entry)
                     try Core.shared.prefs.save()
-                    return r
+                    return (message: r.message, id: entry.id)
                 }
                 setStatus(r.message, ok: true)
-                historyVersion += 1
+                revealHistoryEntry(r.id)
             } catch {
                 setStatus("Clash 导入失败: \(error.localizedDescription)", ok: false)
             }
@@ -973,7 +983,7 @@ final class AppState: ObservableObject {
                     self.historyVersion += 1
                     if !msgs.isEmpty {
                         // 扫描消息不再弹 statusText 横幅(用户确认:每 10 分钟弹一次纯打扰,
-                        // 条目级变化由圆点/分区/行内监控格条承载)—— 落日志即可
+                        // 条目级变化由圆点/行内状态和监控格条承载)—— 落日志即可
                         AppLog.info("健康扫描: " + msgs.joined(separator: "; "))
                     }
                 }
@@ -1232,7 +1242,6 @@ struct HistoryRow: View {
     var onSetProbeEnabled: (String, Bool) -> Void = { _, _ in }
     @State private var showDeleteConfirm = false
     @State private var hovered = false
-    @State private var flashOpacity: Double = 1
 
     private var appLaunch: (cmd: String, icon: String, color: Color)? {
         if entry.targets.contains("grok") { return ("grok", "sparkles", Color(red: 0.35, green: 0.45, blue: 0.85)) }
@@ -1299,7 +1308,7 @@ struct HistoryRow: View {
                         .font(.system(size: 12.5, weight: .semibold))
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    if availability != .available && availability != .inactive {
+                    if availability != .inactive {
                         Text(availability.label)
                             .font(.system(size: 9.5))
                             .foregroundStyle(.secondary)
@@ -1385,9 +1394,9 @@ struct HistoryRow: View {
                         }
                         .padding(.top, 1)
                     }
-                    // key 级格条不再上行:当前死活由圆点+分区表达,时间轴历史(何时死/挂几次/
+                    // key 级格条不再上行:当前死活由圆点和行内状态表达,时间轴历史(何时死/挂几次/
                     // 延迟趋势)在「监控」弹窗的趋势图与事件记录里完整保留。监控系统本身
-                    // (scanHealth)不受影响，仍会按实际状态更新分区，
+                    // (scanHealth)不受影响，仍会按实际状态更新记录，
                     // 也是充值后自动复活的检测器
                 }
 
@@ -1588,32 +1597,19 @@ struct HistoryRow: View {
         // 行 hover:URL/模型/key 掩码/健康详情/延迟/uptime/CPA 链路/鉴定/写入目标
         // (行本身保持紧凑,信息全放悬浮层)
         .help(entry.richTooltip)
-        .opacity(highlighted ? flashOpacity : 1)
         .background(
             RoundedRectangle(cornerRadius: 8)
                 .fill(highlighted
-                      ? Color(red: 0.78, green: 0.28, blue: 0.24).opacity(0.12)
+                      ? Color.accentColor.opacity(0.10)
                       : (hovered ? Color.primary.opacity(0.04) : Color.clear))
                 .overlay(
                     highlighted
                         ? RoundedRectangle(cornerRadius: 8)
-                            .strokeBorder(Color(red: 0.78, green: 0.28, blue: 0.24).opacity(0.5), lineWidth: 1)
+                            .strokeBorder(Color.accentColor.opacity(0.5), lineWidth: 1)
                         : nil
                 )
         )
-        .animation(.easeOut(duration: 0.6), value: highlighted)
-        .onChange(of: highlighted) { _, on in
-            guard on else {
-                flashOpacity = 1
-                return
-            }
-            flashOpacity = 0.3
-            DispatchQueue.main.async {
-                withAnimation(.easeInOut(duration: 0.32).repeatCount(5, autoreverses: true)) {
-                    flashOpacity = 1
-                }
-            }
-        }
+        .animation(.easeOut(duration: 0.2), value: highlighted)
         .onHover { hovered = $0 }
         .contentShape(Rectangle())
     }
@@ -1858,9 +1854,10 @@ struct HelpView: View {
                     }
                     section("健康探测与清理", icon: "heart") {
                         item("每条 provider 可独立禁用探测；站方禁止探测时请在导入前取消「允许探测」，或用行内暂停按钮。关闭后不会获取模型列表或进行真伪鉴定")
-                        item("每小时自动探测。所选模型及适用的 CPA 链路通过后才进入「已验证可用」；部分失败或未验证会单列提示")
+                        item("Provider 默认按最近导入排序；导入完成后自动清空旧筛选并定位记录，搜索框旁可按状态筛选")
+                        item("每小时自动探测。所选模型及适用的 CPA 链路通过后才标记为「已验证可用」；具体状态显示在每条记录内")
                         item("行内 ↻ 是可用性重测；认证章是真伪鉴定，只评估模型能力。上游与 CPA 分别计数，待验证表示尚缺少完整实测证据")
-                        item("监控格从左到右记录历史，右侧最新。历史红格保留，当前分组按最新实测判断")
+                        item("监控格从左到右记录历史，右侧最新。历史红格保留，当前状态按最新实测判断")
                         item("失败记录可先刷新重试；批量删除仅处理当前筛选出的失败记录，并需确认")
                         item("单条删除:历史行垃圾桶图标;删除时自动还原被暂存的旧 provider")
                     }
@@ -2150,15 +2147,10 @@ private final class PlaceholderTextView: NSTextView {
 
 struct PanelView: View {
     @ObservedObject var state: AppState
+    var startServicesOnAppear = true
     @State private var showStatusDetail = false
-    @State private var showDeadArea = false
-    @State private var showQuotaArea = false
-    @State private var showAttentionArea = true
-    @State private var showUnverifiedArea = true
-    @State private var showProbeDisabledArea = true
     @State private var showBulkDeleteConfirm = false
     @State private var pendingDeletionIDs: [String] = []
-    @State private var searchText = ""
     @State private var toastText: String?
     @State private var dropTargeted = false
     @FocusState private var inputFocused: Bool
@@ -2241,11 +2233,6 @@ struct PanelView: View {
             Divider().opacity(0.35)
             VStack(spacing: 12) {
                 inputBlock
-                Toggle("允许探测此 provider（导入验证及后续巡检）", isOn: $state.importAllowProbes)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11))
-                    .disabled(state.isBusy)
-                    .help("站方不允许探测时，请在导入前取消勾选。模型需手动填写，不会自动获取列表或鉴定真伪。")
                 actionRow
                 statusArea
                 historyBlock
@@ -2256,6 +2243,7 @@ struct PanelView: View {
         .frame(minWidth: 600, maxWidth: .infinity, minHeight: 520, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
+            guard startServicesOnAppear else { return }
             DispatchQueue.main.async { inputFocused = true }
             state.scanHealth()
             state.startHealthTimer()
@@ -2556,7 +2544,7 @@ struct PanelView: View {
             placeholder: Self.importPlaceholder
         )
         .padding(8)
-        .frame(minHeight: 72, maxHeight: 130)
+        .frame(minHeight: 72, maxHeight: 96)
         .background(
             RoundedRectangle(cornerRadius: 10)
                 .fill(Color(nsColor: .textBackgroundColor).opacity(0.65))
@@ -2590,6 +2578,7 @@ struct PanelView: View {
                 .frame(minWidth: 110)
             }
             .keyboardShortcut(.return, modifiers: .command)
+            .accessibilityIdentifier("provider-import")
             .buttonStyle(.borderedProminent)
             .disabled(state.isBusy || state.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
@@ -2608,6 +2597,13 @@ struct PanelView: View {
             .disabled(state.isBusy)
             .help("⌘V 粘贴;⌘↩ 导入")
             Spacer()
+            Toggle("允许探测", isOn: $state.importAllowProbes)
+                .accessibilityIdentifier("provider-probe-permission")
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11))
+                .fixedSize()
+                .disabled(state.isBusy)
+                .help("控制本次导入验证及此 provider 的后续巡检。站方不允许探测时，请在导入前取消勾选；模型需手动填写。")
         }
     }
 
@@ -2669,252 +2665,113 @@ struct PanelView: View {
         )
     }
 
-    private func historySectionHeader(_ title: String, count: Int, detail: String,
-                                      expanded: Binding<Bool>) -> some View {
-        Button {
-            withAnimation(.easeInOut(duration: 0.2)) { expanded.wrappedValue.toggle() }
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: expanded.wrappedValue ? "chevron.down" : "chevron.right")
-                Text("\(title) · \(count)").fontWeight(.semibold)
-                Spacer()
-                Text(detail).foregroundStyle(.secondary)
-            }
-            .font(.system(size: 10.5))
-            .padding(8)
-            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
-        }
-        .buttonStyle(.borderless)
-        .padding(.top, 6)
-    }
-
     private var historyBlock: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            let sections = HistorySections(state.core.history.presentationSnapshot(), query: searchText)
-            let sc = (ok: sections.okCount, warn: sections.warnCount, dead: 0)
-            // 横幅只保留「零可用」一种(灰色,真正需要行动的状态)。CPA 链路异常
-            // 横幅已移除(用户确认:无用信息纯打扰;签名制收起也挡不住异常集合
-            // 每轮变动导致的重复弹出)—— 行内 CPA 徽章 + 行内模型监控格条承载
-            if sc.ok == 0 {
-                OverallStatusBanner(okCount: sc.ok, warnCount: sc.warn, deadCount: sc.dead, compact: true)
-            }
-            // 颜色图例常显在主界面(用户确认:不能只靠悬停)—— 模型格条是双维编码
-            // (通过与否 × 延迟快慢),不标注的话「全黄/全紫也 100%」看起来像算错
-            StatusLegend(showUptimeNote: false)
-            Text("色块是历史探测记录，最右侧为最近一次；分组依据最新结果，历史失败不会因恢复而消失。")
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
-            Divider().opacity(0.3)
-            let items = sections.available
-            let attention = sections.attention
-            let unverified = sections.unverified
-            let probeDisabled = sections.probeDisabled
-            let deads = sections.dead
-            let quotas = sections.quota
-            HStack(spacing: 6) {
-                HStack(spacing: 4) {
+        let sections = HistorySections(state.core.history.presentationSnapshot(), query: state.historyQuery)
+        let rows = sections.rows(for: state.historyFilter)
+        let searching = !state.historyQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let filtered = searching || state.historyFilter != .all
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                HStack(spacing: 5) {
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: 9))
+                        .font(.system(size: 10))
                         .foregroundStyle(.secondary)
-                    TextField("搜模型/名称/URL,空格分隔多个词", text: $searchText)
+                    TextField("搜名称 / 模型 / URL / ID", text: $state.historyQuery)
+                        .accessibilityIdentifier("provider-search")
                         .textFieldStyle(.plain)
                         .font(.system(size: 12))
                         .disableAutocorrection(true)
-                    if !searchText.isEmpty {
-                        Button {
-                            searchText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
+                    if !state.historyQuery.isEmpty {
+                        Button { state.historyQuery = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                         }
                         .buttonStyle(.borderless)
                         .help("清空搜索")
                     }
                 }
                 .padding(.horizontal, 8)
-                // 中文方块字比拉丁字母占的行盒高,内边距太小会显得上下顶死:
-                // 用户实测 3pt 难受,加高到 6pt(总高约 26pt)
                 .padding(.vertical, 6)
                 .background(
                     RoundedRectangle(cornerRadius: 6)
                         .fill(Color.primary.opacity(0.05))
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.12), lineWidth: 0.8))
                 )
-                .frame(width: 340)
-                Spacer()
-                Text("已验证可用")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Text("\(items.count)")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.secondary)
-            }
-            let searching = !searchText.trimmingCharacters(in: .whitespaces).isEmpty
-            if items.isEmpty && attention.isEmpty && unverified.isEmpty && deads.isEmpty && quotas.isEmpty && probeDisabled.isEmpty && !searching {
-                VStack(spacing: 6) {
-                    Image(systemName: "tray")
-                        .font(.system(size: 22))
-                        .foregroundStyle(.secondary)
-                    Text("暂无记录")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Text("粘贴 key 后点「导入」")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 22)
-            } else if items.isEmpty && attention.isEmpty && unverified.isEmpty && deads.isEmpty && quotas.isEmpty && probeDisabled.isEmpty && searching {
-                VStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 22))
-                        .foregroundStyle(.secondary)
-                    Text("无匹配「\(searchText)」的记录")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Text("试试更短的关键词,或点 ✕ 清空搜索")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 22)
-            } else {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 2) {
-                            Text("已验证可用 · \(items.count)")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .padding(.vertical, 6)
-                            ForEach(items, id: \.id) { e in
-                                historyRow(e)
-                            }
-                            if !attention.isEmpty {
-                                historySectionHeader("需关注", count: attention.count,
-                                                     detail: "已有部分实测通过，或存在模型/凭据、CPA 链路、目标同步异常；展开查看每条具体原因",
-                                                     expanded: $showAttentionArea)
-                                if showAttentionArea || searching {
-                                    ForEach(attention, id: \.id) { historyRow($0) }
-                                }
-                            }
-                            if !probeDisabled.isEmpty {
-                                historySectionHeader("已禁用探测", count: probeDisabled.count,
-                                                     detail: "按 provider 停用所有探测；可在客户端正常使用配置，当前可用性由客户端确认",
-                                                     expanded: $showProbeDisabledArea)
-                                if showProbeDisabledArea || searching {
-                                    ForEach(probeDisabled, id: \.id) { historyRow($0) }
-                                }
-                            }
-                            if !unverified.isEmpty {
-                                historySectionHeader("待验证", count: unverified.count,
-                                                     detail: "缺少模型、凭据或转发链路实测；点行内 ↻ 可用性重测（真伪鉴定只测能力）",
-                                                     expanded: $showUnverifiedArea)
-                                if showUnverifiedArea || searching {
-                                    ForEach(unverified, id: \.id) { historyRow($0) }
-                                }
-                            }
-                            if !quotas.isEmpty {
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.2)) { showQuotaArea.toggle() }
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: showQuotaArea ? "chevron.down" : "chevron.right")
-                                            .font(.system(size: 10, weight: .semibold))
-                                        Text("额度耗尽")
-                                            .font(.system(size: 11, weight: .semibold))
-                                        Text("\(quotas.count)")
-                                            .font(.system(size: 10, design: .monospaced))
-                                        Spacer()
-                                        Text(showQuotaArea ? "收起" : "无余额/配额耗尽 · 充值后刷新恢复")
-                                            .font(.system(size: 10, weight: .medium))
-                                            .foregroundStyle(showQuotaArea ? Color.secondary : Color(red: 0.80, green: 0.62, blue: 0.20))
-                                    }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 6)
-                                            .fill(Color(red: 0.80, green: 0.62, blue: 0.20).opacity(showQuotaArea ? 0.12 : 0.07))
-                                    )
-                                }
-                                .buttonStyle(.borderless)
-                                .padding(.top, 6)
-                                if showQuotaArea || searching {
-                                    ForEach(quotas, id: \.id) { e in
-                                        historyRow(e)
-                                    }
-                                }
-                            }
-                            if !deads.isEmpty {
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.2)) { showDeadArea.toggle() }
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: showDeadArea ? "chevron.down" : "chevron.right")
-                                            .font(.system(size: 10, weight: .semibold))
-                                        Text("探测失败")
-                                            .font(.system(size: 11, weight: .semibold))
-                                        Text("\(deads.count)")
-                                            .font(.system(size: 10, design: .monospaced))
-                                        Spacer()
-                                        Text(showDeadArea ? "收起" : "最近探测失败，可刷新重试")
-                                            .font(.system(size: 10, weight: .medium))
-                                            .foregroundStyle(showDeadArea ? Color.secondary : Color(red: 0.85, green: 0.30, blue: 0.28))
-                                    }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 6)
-                                            .fill(Color(red: 0.86, green: 0.28, blue: 0.24).opacity(showDeadArea ? 0.12 : 0.07))
-                                    )
-                                }
-                                .buttonStyle(.borderless)
-                                .padding(.top, 6)
-                                if showDeadArea || searching {
-                                    HStack {
-                                        Spacer()
-                                        Button("删除本组 \(deads.count) 条…") {
-                                            pendingDeletionIDs = deads.map(\.id)
-                                            showBulkDeleteConfirm = true
-                                        }
-                                        .buttonStyle(.borderless)
-                                        .disabled(state.isBusy)
-                                        .confirmationDialog("删除所选 \(pendingDeletionIDs.count) 条记录及其目标配置？",
-                                                            isPresented: $showBulkDeleteConfirm) {
-                                            Button("删除这些记录", role: .destructive) {
-                                                state.clearFailed(ids: pendingDeletionIDs)
-                                            }
-                                            Button("取消", role: .cancel) {}
-                                        } message: {
-                                            Text("仅处理当前筛选出的失败记录。暂时失败可以先刷新重试。")
-                                        }
-                                    }
-                                    .padding(6)
-                                    ForEach(deads, id: \.id) { e in
-                                        historyRow(e)
-                                    }
-                                }
-                            }
-                        }
+                Picker("状态筛选", selection: $state.historyFilter) {
+                    ForEach(HistorySections.Filter.allCases, id: \.self) { filter in
+                        Text("\(filter.title) · \(sections.rows(for: filter).count)").tag(filter)
                     }
-                    .frame(maxHeight: .infinity)
-                    .onChange(of: state.highlightPulse) { _, _ in
-                        guard let id = state.highlightID else { return }
-                        if attention.contains(where: { $0.id == id }) { showAttentionArea = true }
-                        if probeDisabled.contains(where: { $0.id == id }) { showProbeDisabledArea = true }
-                        if unverified.contains(where: { $0.id == id }) { showUnverifiedArea = true }
-                        if deads.contains(where: { $0.id == id }) {
-                            showDeadArea = true
+                }
+                .labelsHidden()
+                .frame(width: 170)
+                .help("默认显示全部 Provider；筛选只改变显示，不改变真实验证状态")
+                .accessibilityLabel("Provider 状态筛选")
+                .accessibilityIdentifier("provider-filter")
+            }
+            HStack(spacing: 8) {
+                Text(filtered ? "显示 \(rows.count) / 共 \(sections.totalCount) 个" : "共 \(sections.totalCount) 个 · 已验证可用 \(sections.okCount) 个")
+                Spacer()
+                Text("最近导入在前")
+                if filtered {
+                    Button("显示全部") {
+                        state.historyQuery = ""
+                        state.historyFilter = .all
+                    }.buttonStyle(.borderless)
+                }
+                if state.historyFilter == .dead && !rows.isEmpty {
+                    Button("删除筛选结果…") {
+                        pendingDeletionIDs = rows.map(\.id)
+                        showBulkDeleteConfirm = true
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(state.isBusy)
+                    .confirmationDialog("删除所选 \(pendingDeletionIDs.count) 条记录及其目标配置？",
+                                        isPresented: $showBulkDeleteConfirm) {
+                        Button("删除这些记录", role: .destructive) { state.clearFailed(ids: pendingDeletionIDs) }
+                        Button("取消", role: .cancel) {}
+                    } message: {
+                        Text("仅处理当前筛选出的失败记录。暂时失败可以先刷新重试。")
+                    }
+                }
+            }
+            .font(.system(size: 10.5))
+            .foregroundStyle(.secondary)
+            StatusLegend(showUptimeNote: false)
+            Text("状态见每条记录；色块为历史探测结果，最右侧为最近一次。")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+            Divider().opacity(0.3)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        Color.clear.frame(height: 0).id("provider-list-top")
+                        if rows.isEmpty {
+                            VStack(spacing: 6) {
+                                Image(systemName: filtered ? "magnifyingglass" : "tray")
+                                    .font(.system(size: 22))
+                                Text(filtered ? "没有匹配的 Provider" : "暂无 Provider")
+                                    .font(.system(size: 12, weight: .medium))
+                                Text(filtered ? "调整搜索或状态筛选，或点「显示全部」" : "粘贴 key 后点「导入」，新记录会显示在最上方")
+                                    .font(.system(size: 11))
+                            }
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 22)
                         }
-                        if quotas.contains(where: { $0.id == id }) {
-                            showQuotaArea = true
-                        }
-                        withAnimation(.easeOut(duration: 0.25)) {
-                            proxy.scrollTo(id, anchor: .center)
-                        }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 4.2) {
-                            if state.highlightID == id { state.highlightID = nil }
-                        }
+                        ForEach(rows, id: \.id) { e in historyRow(e).id(e.id) }
+                    }
+                }
+                .frame(maxHeight: .infinity)
+                .onChange(of: state.historyFilter) { _, _ in proxy.scrollTo("provider-list-top", anchor: .top) }
+                .onChange(of: state.historyQuery) { _, _ in proxy.scrollTo("provider-list-top", anchor: .top) }
+                .onChange(of: state.highlightPulse, initial: true) { _, pulse in
+                    guard let id = state.highlightID else { return }
+                    // 等清空搜索/筛选后的 LazyVStack 完成更新，再定位新记录或重复记录。
+                    DispatchQueue.main.async {
+                        guard state.highlightID == id, state.highlightPulse == pulse else { return }
+                        proxy.scrollTo(id, anchor: .top)
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 4.2) {
+                        if state.highlightID == id && state.highlightPulse == pulse { state.highlightID = nil }
                     }
                 }
             }
@@ -3369,42 +3226,6 @@ struct StatusLegend: View {
 
 
 /// 单条目的延迟趋势图 + 探测明细。数据源 = probeLog(每条目滚动 30 点)
-
-
-// MARK: - 总体状态横幅(status page 标志性元素)
-
-/// "All Systems Operational" 式横幅:按 active 条目的 health 分布分级
-struct OverallStatusBanner: View {
-    let okCount: Int
-    let warnCount: Int
-    let deadCount: Int
-    var compact = false
-
-    var body: some View {
-        // 横幅和列表共用当前可用性判断；历史通过率不参与当前分组。
-        let (bg, icon, title): (Color, String, String) = {
-            if okCount == 0 {
-                return (Color.secondary.opacity(0.75),
-                        "minus.circle.fill", "暂无全部通过的网关，请查看下方需关注和待验证分区")
-            }
-            if warnCount > 0 {
-                return (Color(red: 0.85, green: 0.55, blue: 0.15),
-                        "exclamationmark.triangle.fill",
-                        "全部通过 \(okCount) 个 · \(warnCount) 个需关注")
-            }
-            return (Color(red: 0.18, green: 0.52, blue: 0.34),
-                    "checkmark.seal.fill", "已探测可用 · \(okCount) 个")
-        }()
-        HStack(spacing: 8) {
-            Image(systemName: icon).font(.system(size: compact ? 13 : 15))
-            Text(title).font(.system(size: compact ? 12 : 13, weight: .semibold))
-            Spacer()
-        }
-        .foregroundStyle(.white)
-        .padding(.horizontal, 12).padding(.vertical, compact ? 7 : 10)
-        .background(RoundedRectangle(cornerRadius: 8).fill(bg))
-    }
-}
 
 
 /// CPA 管理 API 配置:密钥 + 可选地址;保存时实测 GET config.yaml 验证

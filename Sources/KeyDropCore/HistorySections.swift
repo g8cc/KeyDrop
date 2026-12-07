@@ -1,7 +1,25 @@
 import Foundation
 
-/// 一份历史快照只排序一次,各分区互斥。搜索条件预先分词,不在每行重新解析。
+/// 一份历史快照只排序一次；默认列表保持最近导入顺序，状态分区用作可选筛选。
 public struct HistorySections {
+    public enum Filter: String, CaseIterable {
+        case all, available, attention, unverified, probeDisabled, quota, dead
+
+        public var title: String {
+            switch self {
+            case .all: return "全部 Provider"
+            case .available: return "已验证可用"
+            case .attention: return "部分通过 / 异常"
+            case .unverified: return "待验证"
+            case .probeDisabled: return "已禁用探测"
+            case .quota: return "额度耗尽"
+            case .dead: return "探测失败"
+            }
+        }
+    }
+
+    public private(set) var all: [HistoryEntry] = []
+    public private(set) var totalCount = 0
     public private(set) var probeDisabled: [HistoryEntry] = []
     public private(set) var available: [HistoryEntry] = []
     public private(set) var attention: [HistoryEntry] = []
@@ -11,10 +29,23 @@ public struct HistorySections {
     public private(set) var okCount = 0
     public private(set) var warnCount = 0
 
+    public func rows(for filter: Filter) -> [HistoryEntry] {
+        switch filter {
+        case .all: return all
+        case .available: return available
+        case .attention: return attention
+        case .unverified: return unverified
+        case .probeDisabled: return probeDisabled
+        case .quota: return quota
+        case .dead: return dead
+        }
+    }
+
     public init(_ entries: [HistoryEntry], query: String = "", limit: Int = .max) {
         let terms = query.lowercased().split(whereSeparator: { $0.isWhitespace })
         let limit = max(0, limit)
-        for e in entries.filter({ $0.status == "active" }).sorted(by: { $0.ts > $1.ts }) {
+        for e in entries.filter({ $0.status == "active" }).sorted(by: { $0.ts == $1.ts ? $0.id < $1.id : $0.ts > $1.ts }) {
+            totalCount += 1
             let availability = e.availability
             if availability == .chainError || availability == .partial || availability == .retry || availability == .syncError || availability == .poolPartial {
                 warnCount += 1
@@ -26,6 +57,7 @@ public struct HistorySections {
                     .compactMap { $0 }.joined(separator: " ").lowercased()
                 guard terms.allSatisfy({ haystack.contains($0) }) else { continue }
             }
+            if all.count < limit { all.append(e) }
             switch availability {
             case .probeDisabled:
                 if probeDisabled.count < limit { probeDisabled.append(e) }

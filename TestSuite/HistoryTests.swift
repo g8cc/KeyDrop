@@ -154,6 +154,51 @@ enum HistoryTests {
             t.equal(HistorySections(many).available.count, 81, "默认不静默截掉 60 条以后的配置")
             t.equal(HistorySections(many, limit: 3).available.count, 3, "显式数量限制仍有效")
         }
+        h.runSuite("History.default list preserves import order across every state") { t in
+            var good = entry("list-good", ts: 1)
+            good.models = ["a", "b"]
+            good.healthAt = 10
+            good.modelProbeLog = ["a": [ProbePoint(t: 10, ms: 1, ok: true)],
+                                  "b": [ProbePoint(t: 10, ms: 1, ok: true)]]
+            var partial = good
+            partial.id = "list-partial"; partial.ts = 2
+            partial.modelProbeLog?["b"] = [ProbePoint(t: 10, ms: nil, ok: false)]
+            var pending = good
+            pending.id = "list-pending"; pending.ts = 3; pending.modelProbeLog = nil
+            var quota = good
+            quota.id = "list-quota"; quota.ts = 4; quota.health = "quota"
+            var dead = good
+            dead.id = "list-dead"; dead.ts = 5; dead.health = "dead"
+            var disabled = good
+            disabled.id = "list-disabled"; disabled.ts = 6; disabled.probeEnabled = false
+            var deleted = good
+            deleted.id = "list-deleted"; deleted.ts = 7; deleted.status = "deleted"
+            let records = [good, dead, partial, disabled, pending, quota, deleted]
+            let sections = HistorySections(records)
+            let expected = [disabled.id, dead.id, quota.id, pending.id, partial.id, good.id]
+            t.equal(sections.rows(for: .all).map(\.id), expected, "默认展示所有状态，新导入的禁用/失败/待验证也在前面")
+            t.equal(sections.totalCount, 6, "总数不包含已删除记录")
+            t.equal(sections.rows(for: .available).map(\.id), [good.id], "全部列表不改变可用性口径")
+            t.equal(sections.rows(for: .attention).map(\.id), [partial.id])
+            t.equal(sections.rows(for: .unverified).map(\.id), [pending.id])
+            t.equal(sections.rows(for: .quota).map(\.id), [quota.id])
+            t.equal(sections.rows(for: .dead).map(\.id), [dead.id])
+            t.equal(sections.rows(for: .probeDisabled).map(\.id), [disabled.id])
+            let partition = HistorySections.Filter.allCases.filter { $0 != .all }.flatMap { sections.rows(for: $0) }
+            t.equal(Set(partition.map(\.id)), Set(expected), "所有状态筛选完整覆盖且互斥")
+            t.equal(partition.count, sections.all.count, "记录不重复显示")
+            let searched = HistorySections(records, query: "LIST-DISABLED a")
+            t.equal(searched.all.map(\.id), [disabled.id], "搜索在所有状态中按多词匹配")
+            t.equal(searched.totalCount, 6, "搜索不会把总数冒充匹配数")
+            t.equal(HistorySections(records, query: " \n\t").all.map(\.id), expected, "纯空白搜索与全部一致")
+            t.equal(HistorySections(records, query: "no-match").all.count, 0)
+            t.equal(HistorySections(records, limit: 2).all.map(\.id), Array(expected.prefix(2)))
+            t.expect(HistorySections(records, limit: -1).all.isEmpty, "负限制安全处理")
+            t.expect(HistorySections([]).all.isEmpty, "空列表安全处理")
+            var tied = good; tied.id = "list-a"
+            t.equal(HistorySections([good, tied]).all.map(\.id), [tied.id, good.id], "相同导入时间保持稳定顺序")
+            t.equal(HistorySections.Filter.all.title, "全部 Provider")
+        }
         h.runSuite("History.rejects stale pool probe results") { t in
             let env = try TestEnv("hist-stale-pool-probe")
             defer { env.cleanup() }

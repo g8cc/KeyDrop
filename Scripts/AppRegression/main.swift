@@ -9,6 +9,9 @@ let testDir = NSTemporaryDirectory() + "KeyDropAppTests-" + UUID().uuidString
 setenv("KEYDROP_HOME", testDir, 1)
 setenv("KEYDROP_CC_DB", testDir + "/absent.db", 1)
 setenv("KEYDROP_CPA_CONFIG", testDir + "/absent.yaml", 1)
+setenv("DSH_HOME", testDir + "/dsh", 1)
+setenv("KEYDROP_DSH_SETTINGS", testDir + "/dsh/settings.yaml", 1)
+setenv("KEYDROP_DSH_CREDENTIALS", testDir + "/dsh/credentials.yaml", 1)
 setenv("KEYDROP_NO_AUTOPROXY", "1", 1)
 setenv("KEYDROP_LLM_PARSE", "0", 1)
 signal(SIGPIPE, SIG_IGN)
@@ -90,7 +93,7 @@ check(MonitorPresentation.cpaBadgeLabel(cpaEntry) == "CPA ⚠", "真实链路失
 cpaEntry.targets = []
 check(MonitorPresentation.cpaBadgeLabel(cpaEntry) == nil, "非 CPA 目标不展示历史徽章")
 
-let view = NSHostingView(rootView: PanelView(state: AppState()))
+let view = NSHostingView(rootView: PanelView(state: AppState(), startServicesOnAppear: false))
 let window = MainWindow.make(contentView: view)
 check(!(window is NSPanel), "使用普通 NSWindow")
 check(window.styleMask.contains([.resizable, .miniaturizable, .closable]), "支持缩放、最小化和关闭")
@@ -258,6 +261,29 @@ Task { @MainActor in
     let pickerFinished = await waitUntil { !state.isBusy }
     check(pickerFinished && !state.modelPickerShown && !state.importCanCancel && state.input == raw && state.statusOK
           && state.statusText == "已取消导入", "在模型弹窗取消时释放 busy 状态、保留输入并显示取消结果")
+
+    let importedState = AppState()
+    importedState.historyQuery = "旧搜索无匹配"
+    importedState.historyFilter = .dead
+    let importFixture = #"{"base_url":"https://fixture.invalid/v1","api_key":"sk-layout-import-fixture1111","model":"gpt-fixture-chat"}"#
+    await importedState.continueAddKey(raw: importFixture, dshOnly: true)
+    let importedEntry = Core.shared.history.presentationSnapshot().first { $0.key == "sk-layout-import-fixture1111" }
+    check(importedState.statusOK && importedEntry != nil, "隔离 DSH 导入成功，不请求上游: \(importedState.statusText)")
+    check(importedState.highlightID == importedEntry?.id && importedState.highlightPulse > 0,
+          "成功导入后定位并高亮新 Provider，而不只在重复导入时定位")
+    check(importedState.historyQuery.isEmpty && importedState.historyFilter == .all,
+          "导入后清空旧搜索和状态筛选，空结果界面也能显示新 Provider")
+    let firstPulse = importedState.highlightPulse
+    importedState.historyQuery = "继续搜索"; importedState.historyFilter = .available
+    await importedState.continueAddKey(raw: importFixture, dshOnly: true)
+    check(importedState.highlightID == importedEntry?.id && importedState.highlightPulse == firstPulse + 1
+          && importedState.historyQuery.isEmpty && importedState.historyFilter == .all,
+          "成功更新旧 Provider 也重新定位，不依赖导入时间是否改变")
+    importedState.historyQuery = "隐藏重复项"; importedState.historyFilter = .dead
+    await importedState.continueAddKey(raw: importFixture.replacingOccurrences(of: "fixture.invalid", with: "other.invalid"), dshOnly: true)
+    check(!importedState.statusOK && importedState.highlightID == importedEntry?.id
+          && importedState.highlightPulse == firstPulse + 2 && importedState.historyQuery.isEmpty
+          && importedState.historyFilter == .all, "重复凭据报错也清空筛选并定位已有 Provider")
 
     let updateDefaultsName = "KeyDropUpdaterTests-\(UUID().uuidString)"
     let updateDefaults = UserDefaults(suiteName: updateDefaultsName)!
