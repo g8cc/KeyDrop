@@ -33,11 +33,7 @@ enum ModelPicker {
         let hint = "空格 勾选/取消 · ↑↓ 移动 · 输入 过滤 · a 全选 · Enter 确认 · Esc 取消"
 
         func filtered() -> [String] {
-            guard !query.isEmpty else { return models }
-            let q = query.lowercased()
-            let contains = models.filter { $0.lowercased().contains(q) }
-            let starts = contains.filter { $0.lowercased().hasPrefix(q) }
-            return starts + contains.filter { !starts.contains($0) }
+            ModelSearch.filter(models, query: query)
         }
 
         func render() {

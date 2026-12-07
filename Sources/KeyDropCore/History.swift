@@ -702,6 +702,24 @@ public final class HistoryStore {
 
     private let lock = NSLock()
     private var _items: [HistoryEntry] = []
+    // 显示快照只发布已成功读取/落盘的状态。独立短锁不参与文件锁或 JSON IO,
+    // 避免后台写入等 flock / 编解码时,SwiftUI body 被同一把 store 锁卡住。
+    private let presentationLock = NSLock()
+    private var presentedItems: [HistoryEntry] = []
+
+    /// UI 渲染专用:不读盘,不等待写入;外部变更由目录监听消费并通知 UI。
+    /// 修改/验证操作仍使用 snapshot/find,在后台读取最新的权威状态。
+    public func presentationSnapshot() -> [HistoryEntry] {
+        presentationLock.lock(); defer { presentationLock.unlock() }
+        return presentedItems
+    }
+
+    /// 调用方持有 store 锁;只有完整状态提交后才发布,失败/半成品不进入 UI。
+    private func publishPresentationLocked() {
+        presentationLock.lock(); defer { presentationLock.unlock() }
+        presentedItems = _items
+    }
+
     /// 启动 load 时磁盘上已有的条目 id 快照。
     /// 防复活规则:内存条目若既不在当前文件、也不在 loadedIDs(=本会话新增),视为其他进程已删除,丢弃。
     /// 旧实现用 `ts > fileMaxTS` 判断,被删条目恰好是最新时 ts 最大 → 复活,bug。
@@ -823,12 +841,14 @@ public final class HistoryStore {
             _items = []; loadedIDs = []
             lastMtime = currentMtime
             dataGeneration += 1
+            publishPresentationLocked()
         } else if let w = try? JSONDecoder().decode(Wrapper.self, from: data) {
             _items = w.items
             loadedIDs = Set(w.items.map { $0.id })
             lastMtime = currentMtime
             lastParseFailureAt = nil   // 成功消费后清除退避,后续失败立即重试
             dataGeneration += 1
+            publishPresentationLocked()
         } else {
             // 解析失败:很可能是 CLI 写到一半被并发读到(partial JSON)。保留上一份内存,不要清空,
             // 否则 mtime 刷新路径下 UI 会出现短暂的「历史清空」闪动。
@@ -926,6 +946,7 @@ public final class HistoryStore {
         // 落盘后再收紧一次(与 ImageChannelStore.save 同一处理)。
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
         _items = merged
+        publishPresentationLocked()
         // 已落盘的 id 全部登记:此后任何一次 save 发现它从文件消失 → 其他进程删除 → 不复活
         loadedIDs = Set(merged.map { $0.id })
         // 落盘后同步 mtime:避免下一次 save 把「自己刚写的」误判为外部变更,
@@ -1395,6 +1416,60 @@ public final class HistoryStore {
         }
     }
 
+    /// 启动压实基于锁内的最新状态一次性提交,避免逐条重写整份账本。
+    /// 只改备注与过期墓碑负载,保留并发探测/编辑的其他字段。
+    func compactLedger(cutoff: TimeInterval, normalizeNote: (String?) -> String?) throws -> (purged: Int, normalized: Int) {
+        lock.lock(); defer { lock.unlock() }
+        return try FileLock.withLock(FileLock.lockPath(for: fileURL.path)) {
+            refreshIfExternalChangeLocked()
+            let previous = _items
+            let now = Date().timeIntervalSince1970
+            var purged = 0, normalized = 0
+            var dirtyIDs = Set<String>()
+            for i in _items.indices {
+                var e = _items[i]
+                var dirty = false
+                var didPurge = false
+                // ① note 归一
+                let n = normalizeNote(e.note)
+                if n != e.note { e.note = n; dirty = true; normalized += 1 }
+                // ② 超期已删 → 审计桩(计龄:deletedAt 缺失的历史条目回退 healthAt/ts)
+                if e.status == "deleted" {
+                    let age = e.deletedAt ?? e.healthAt ?? e.ts
+                    if age < cutoff, e.key != nil || e.poolKeys != nil || e.probeLog != nil || e.modelProbeLog != nil || e.poolProbeLog != nil || e.credentialProbeLog != nil
+                        || e.raw != "archived" {
+                        e.key = nil
+                        e.poolKeys = nil
+                        e.raw = "archived"
+                        e.probeLog = nil
+                        e.modelProbeLog = nil
+                        e.poolProbeLog = nil; e.credentialProbeLog = nil
+                        e.targetSyncErrors = nil
+                        e.healthDetail = nil
+                        e.latencyMs = nil
+                        e.viaCPAOk = nil
+                        e.viaCPAAt = nil
+                        e.ccMissing = nil
+                        e.note = "审计桩: 超期已删除条目,明文 key/探测历史已按保留策略清除"
+                        if e.deletedAt == nil { e.deletedAt = age }
+                        dirty = true
+                        didPurge = true
+                        purged += 1
+                    }
+                }
+                if dirty {
+                    if !didPurge { e.updatedAt = now }
+                    _items[i] = e
+                    dirtyIDs.insert(e.id)
+                }
+            }
+            guard !dirtyIDs.isEmpty else { return (0, 0) }
+            do { try saveLockedNoFlock(dirtyIDs: dirtyIDs) }
+            catch { _items = previous; throw error }
+            return (purged, normalized)
+        }
+    }
+
     /// 批量更新后只落盘一次。健康扫描等高频小更新的场景用这个,
     /// 逐条 update 会把整份历史反复序列化写盘(O(N²) IO 放大)。
     public func updateAll(_ entries: [HistoryEntry]) throws {
@@ -1469,6 +1544,7 @@ public final class HistoryStore {
                 if !_items.contains(where: { $0.id == dup.id }) {
                     _items.insert(dup, at: 0)
                     loadedIDs.insert(dup.id)
+                    publishPresentationLocked()
                 }
                 return  // 已有同 key 条目:不插入
             }

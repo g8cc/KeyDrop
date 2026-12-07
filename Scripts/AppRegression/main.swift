@@ -14,6 +14,7 @@ setenv("KEYDROP_LLM_PARSE", "0", 1)
 signal(SIGPIPE, SIG_IGN)
 defer { try? FileManager.default.removeItem(atPath: testDir) }
 let app = NSApplication.shared
+app.setActivationPolicy(.prohibited)
 var failures = 0
 func check(_ condition: @autoclosure () -> Bool, _ message: String) {
     if condition() { print("✓ \(message)") } else { failures += 1; print("✗ \(message)") }
@@ -182,6 +183,38 @@ Task { @MainActor in
           "CLI 可重新允许单个 provider 探测")
     check(CLI.run(["probe-off", protectedProvider.id]) == 0 && Core.shared.history.find(idPrefix: protectedProvider.id)?.isProbeEnabled == false,
           "CLI 可独立禁用单个 provider 探测")
+
+    // 背景写入被跨进程锁挡住时,鉴定预检不能阻塞主线程,也不能越过禁用策略。
+    let lockHeld = DispatchSemaphore(value: 0), releaseLock = DispatchSemaphore(value: 0)
+    let lockFinished = DispatchSemaphore(value: 0), writerStarted = DispatchSemaphore(value: 0), writerFinished = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInitiated).async {
+        try! FileLock.withLock(testDir + "/history.json.keydrop-lock") {
+            lockHeld.signal(); _ = releaseLock.wait(timeout: .now() + 3)
+        }
+        lockFinished.signal()
+    }
+    check(lockHeld.wait(timeout: .now() + 2) == .success, "隔离账本写锁已持有")
+    let lockedProvider = Core.shared.history.presentationSnapshot().first { $0.id == protectedProvider.id }!
+    DispatchQueue.global(qos: .userInitiated).async {
+        writerStarted.signal(); try! Core.shared.history.update(lockedProvider); writerFinished.signal()
+    }
+    check(writerStarted.wait(timeout: .now() + 2) == .success && writerFinished.wait(timeout: .now() + 0.05) == .timedOut,
+          "后台写入正在等待跨进程锁")
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.6) { releaseLock.signal() }
+    let preflightState = AppState()
+    let preflightStart = DispatchTime.now().uptimeNanoseconds
+    preflightState.doVerify(protectedProvider.id)
+    let preflightMS = Double(DispatchTime.now().uptimeNanoseconds - preflightStart) / 1e6
+    check(preflightMS < 200, "鉴定预检不在主线程等待账本写锁")
+    let preflightFinished = await waitUntil { preflightState.verifyingID == nil }
+    check(preflightFinished && preflightState.verifyingModel == nil && !preflightState.verifySheetShown
+          && preflightState.verifyReports.isEmpty, "后台预检读取最新禁用策略并正确复位,不发探测")
+    check(writerFinished.wait(timeout: .now() + 2) == .success && lockFinished.wait(timeout: .now() + 2) == .success,
+          "预检与后台写入正常收尾")
+    preflightState.doVerify(hiddenFailure.id)
+    let invalidPreflightFinished = await waitUntil { preflightState.verifyingID == nil }
+    check(invalidPreflightFinished && preflightState.statusText.contains("缺少 URL/key/模型") && !preflightState.statusOK,
+          "缺少模型的鉴定预检给出错误并复位,不发探测")
 
     let deletionState = AppState()
     deletionState.clearFailed(ids: [selectedFailure.id, recovered.id])

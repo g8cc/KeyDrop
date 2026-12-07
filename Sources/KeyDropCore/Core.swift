@@ -1852,7 +1852,8 @@ public final class Core {
         return out
     }
 
-    /// 账本压实(启动 self-heal 执行,离线安全):    /// ① note 归一 —— 按 "; " 分句去重 + 总长上限。历史 bug 实证:单条 note 同一句
+    /// 账本压实(启动 self-heal 执行,离线安全):
+    /// ① note 归一 —— 按 "; " 分句去重 + 总长上限。历史 bug 实证:单条 note 同一句
     ///    「可手动重新导入」重复 655 遍(25KB),每轮对账全量重写白白放大 IO;
     /// ② 超期已删条目转审计桩 —— status=deleted 且删除超 30 天的条目,清除明文
     ///    key/raw/probeLog/note,保留 id/name/url/keyMasked/targets/时间戳供追溯。
@@ -1861,52 +1862,10 @@ public final class Core {
     public func compactLedger() -> [String] {
         let cutoff = Date().timeIntervalSince1970 - 30 * 24 * 3600
         var out: [String] = []
-        var purged = 0
-        var normalized = 0
-        var noteFixes: [HistoryEntry] = []   // 仅 note 归一(可能仍是 active)
-        var stubs: [HistoryEntry] = []       // 转审计桩(必须整条替换)
-        for var e in history.snapshot() {
-            var dirty = false
-            var didPurge = false
-            // ① note 归一
-            let n = Self.normalizedNote(e.note)
-            if n != e.note { e.note = n; dirty = true; normalized += 1 }
-            // ② 超期已删 → 审计桩(计龄:deletedAt 缺失的历史条目回退 healthAt/ts)
-            if e.status == "deleted" {
-                let age = e.deletedAt ?? e.healthAt ?? e.ts
-                if age < cutoff, e.key != nil || e.poolKeys != nil || e.probeLog != nil || e.modelProbeLog != nil || e.poolProbeLog != nil || e.credentialProbeLog != nil
-                    || e.raw != "archived" {
-                    e.key = nil
-                    e.poolKeys = nil
-                    e.raw = "archived"
-                    e.probeLog = nil
-                    e.modelProbeLog = nil
-                    e.poolProbeLog = nil; e.credentialProbeLog = nil
-                    e.targetSyncErrors = nil
-                    e.healthDetail = nil
-                    e.latencyMs = nil
-                    e.viaCPAOk = nil
-                    e.viaCPAAt = nil
-                    e.ccMissing = nil
-                    e.note = "审计桩: 超期已删除条目,明文 key/探测历史已按保留策略清除"
-                    if e.deletedAt == nil { e.deletedAt = age }
-                    dirty = true
-                    didPurge = true
-                    purged += 1
-                }
-            }
-            if dirty {
-                if didPurge { stubs.append(e) } else { noteFixes.append(e) }
-            }
-        }
-        // note 归一走 update:probeLog/modelProbeLog 是 store 托管字段,updateAll 整条替换
-        // 会把快照之后并发追加的探测点静默回滚。审计桩恰恰需要显式清除探测历史,
-        // 必须走 updateAll(唯一的整条替换通道),两批各一次落盘
         do {
-            for e in noteFixes { try history.update(e) }
-            if !stubs.isEmpty { try history.updateAll(stubs) }
-            if purged > 0 { out.append("压实: \(purged) 条超期已删条目已转审计桩(明文 key/探测历史已清除)") }
-            if normalized > 0 { out.append("压实: \(normalized) 条条目的备注已去重截断") }
+            let result = try history.compactLedger(cutoff: cutoff, normalizeNote: Self.normalizedNote)
+            if result.purged > 0 { out.append("压实: \(result.purged) 条超期已删条目已转审计桩(明文 key/探测历史已清除)") }
+            if result.normalized > 0 { out.append("压实: \(result.normalized) 条条目的备注已去重截断") }
         } catch {
             out.append("⚠ 账本压实写入失败: \(error.localizedDescription)")
         }

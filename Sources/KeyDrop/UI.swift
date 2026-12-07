@@ -39,7 +39,7 @@ struct VerifyReportSheet: View {
             Text("能力阶梯实测:随机算术/字母计数/排名逻辑题,程序判定答案,每次新题不可背 —— 非指纹检测。绿=实测达旗舰级;黄=实测中端/基础级(疑似模型替换/降级);红=基础任务失败(网关异常或非模型响应)。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            if let id = state.verifySheetID, let entry = Core.shared.history.find(idPrefix: id) {
+            if let id = state.verifySheetID, let entry = state.core.history.presentationSnapshot().first(where: { $0.id == id }) {
                 let models = (entry.models ?? (entry.model.map { [$0] } ?? []))
                 if models.count > 1 {
                     Text("逐模型结论(点「鉴定」实测该模型,约 1-3 分钟):")
@@ -528,30 +528,31 @@ final class AppState: ObservableObject {
     /// - Parameter model: 指定模型;nil = 第一个未鉴定的模型(全鉴定过取第一个)
     func doVerify(_ id: String, model: String? = nil) {
         guard verifyingModel == nil else { return }
-        guard let entry = core.history.find(idPrefix: id), entry.isProbeEnabled else { return }
-        let models = (entry.models ?? (entry.model.map { [$0] } ?? []))
-        guard let url = entry.url, !url.isEmpty,
-              let key = Core.shared.extractKey(entry), !key.isEmpty,
-              !models.isEmpty else {
-            setStatus("该条目缺少 URL/key/模型,无法鉴定", ok: false)
-            return
-        }
-        let target = (model?.trimmingCharacters(in: .whitespacesAndNewlines))
-            .flatMap { m in models.first { $0 == m } }
-            ?? models.first { entry.verifyVerdicts?[$0] == nil }
-            ?? models.first!
-        verifySheetID = id
-        verifySheetShown = true
-        verifyingModel = target
+        // 预检也可能等待账本写锁或解析文件来源,与实际探测一样放后台。
+        verifyingModel = model ?? ""
         verifyingID = id
         Task { @MainActor in
             defer {
                 verifyingModel = nil
                 verifyingID = nil
             }
-            // find + update(全量历史落盘,flock)在后台做:大账本下同步写会让
-            // 主线程卡几十到上百毫秒(与 doAddClashProxies 同一处理)
             do {
+                let target = try await runOffPool { () throws -> String? in
+                    guard let entry = Core.shared.history.find(idPrefix: id), entry.isProbeEnabled else { return nil }
+                    let models = entry.models ?? (entry.model.map { [$0] } ?? [])
+                    guard let url = entry.url, !url.isEmpty,
+                          let key = Core.shared.extractKey(entry), !key.isEmpty, !models.isEmpty else {
+                        throw ParseError.io("该条目缺少 URL/key/模型,无法鉴定")
+                    }
+                    return (model?.trimmingCharacters(in: .whitespacesAndNewlines))
+                        .flatMap { m in models.first { $0 == m } }
+                        ?? models.first { entry.verifyVerdicts?[$0] == nil }
+                        ?? models.first!
+                }
+                guard let target else { return }
+                verifySheetID = id
+                verifySheetShown = true
+                verifyingModel = target
                 let result = try await runOffPool {
                     try Core.shared.probeAuthenticity(entryIDPrefix: id, model: target)
                 }
@@ -595,7 +596,7 @@ final class AppState: ObservableObject {
                         self.pickModelsSync(options)
                     }
                 }
-                setStatus(msg, ok: core.history.find(idPrefix: id)?.healthColor.ok == true)
+                setStatus(msg, ok: core.history.presentationSnapshot().first(where: { $0.id == id })?.healthColor.ok == true)
                 historyVersion += 1
                 notify(summary: "KeyDrop 刷新完成", body: msg)
             } catch {
@@ -816,32 +817,30 @@ final class AppState: ObservableObject {
 
     func doLaunchApp(entryID: String, cmd: String) {
         guard !isBusy else { return }
-        let entry = core.history.find(idPrefix: entryID)
-        let needsActivate = entry?.targets.contains("cpa") == true
-            && entry?.targets.contains(where: { $0.hasPrefix("ccswitch") }) != true
-            && entry?.targets.contains("grok") != true
-
-        if needsActivate {
-            isBusy = true
-            busyLabel = "激活并打开…"
-            Task { @MainActor in
-                defer {
-                    isBusy = false
-                    busyLabel = ""
-                }
-                do {
-                    let msg = try await runOffPool {
-                        try Core.shared.activateCPA(entryIDPrefix: entryID)
-                    }
-                    setStatus(msg, ok: true)
-                    historyVersion += 1
-                    Self.openTerminal(cmd)
-                } catch {
-                    setStatus("CPA 激活失败: \(error.localizedDescription)", ok: false)
-                }
+        isBusy = true
+        busyLabel = "打开应用…"
+        Task { @MainActor in
+            defer {
+                isBusy = false
+                busyLabel = ""
             }
-        } else {
-            Self.openTerminal(cmd)
+            do {
+                // 启动决策必须基于最新记录;在后台读取,避免等待写锁卡住界面。
+                let message = try await runOffPool { () throws -> String? in
+                    let entry = Core.shared.history.find(idPrefix: entryID)
+                    let needsActivate = entry?.targets.contains("cpa") == true
+                        && entry?.targets.contains(where: { $0.hasPrefix("ccswitch") }) != true
+                        && entry?.targets.contains("grok") != true
+                    return needsActivate ? try Core.shared.activateCPA(entryIDPrefix: entryID) : nil
+                }
+                if let message {
+                    setStatus(message, ok: true)
+                    historyVersion += 1
+                }
+                Self.openTerminal(cmd)
+            } catch {
+                setStatus("CPA 激活失败: \(error.localizedDescription)", ok: false)
+            }
         }
     }
 
@@ -991,7 +990,7 @@ final class AppState: ObservableObject {
 
     func clearFailed(ids displayedIDs: [String]) {
         let selected = Set(displayedIDs)
-        let ids = core.history.snapshot()
+        let ids = core.history.presentationSnapshot()
             .filter { selected.contains($0.id) && ($0.availability == .dead || $0.availability == .error) }
             .map { $0.id }
         guard !ids.isEmpty, !isBusy else { return }
@@ -1630,11 +1629,7 @@ struct ModelPickerView: View {
     @State private var customInput = ""
 
     var filtered: [String] {
-        guard !query.isEmpty else { return allOptions }
-        let q = query.lowercased()
-        let contains = allOptions.filter { $0.lowercased().contains(q) }
-        let starts = contains.filter { $0.lowercased().hasPrefix(q) }
-        return starts + contains.filter { !starts.contains($0) }
+        ModelSearch.filter(allOptions, query: query)
     }
 
     private var customModels: [String] {
@@ -2695,7 +2690,7 @@ struct PanelView: View {
 
     private var historyBlock: some View {
         VStack(alignment: .leading, spacing: 8) {
-            let sections = HistorySections(state.core.history.snapshot(), query: searchText)
+            let sections = HistorySections(state.core.history.presentationSnapshot(), query: searchText)
             let sc = (ok: sections.okCount, warn: sections.warnCount, dead: 0)
             // 横幅只保留「零可用」一种(灰色,真正需要行动的状态)。CPA 链路异常
             // 横幅已移除(用户确认:无用信息纯打扰;签名制收起也挡不住异常集合
