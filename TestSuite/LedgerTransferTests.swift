@@ -6,6 +6,54 @@ import KeyDropCore
 /// replayArtifacts 按各条目的 targets 重放 —— 账本是源,产物是派生。
 enum LedgerTransferTests {
     static func run(_ h: Harness) {
+        h.runSuite("LedgerTransfer.preference warning preserves committed migration") { t in
+            let env = try TestEnv("ledger-migrate-prefs-warning")
+            defer { env.cleanup() }
+            let core = Core()
+            core.prefs.useCPA = false
+            try core.prefs.save()
+            let originalPrefs = env.read("home/prefs.json")
+            let record = HistoryTests.entry("migrate-prefs-warning", ts: 1)
+            let payload = LedgerPayload(schemaVersion: LedgerCrypto.currentSchemaVersion, exportedAt: 1,
+                                        appVersion: "fixture", entries: [record],
+                                        switches: .init(useCC: false, useGrok: false, useCPA: true,
+                                                        useDSH: false, cpaResident: false))
+            let encrypted = try LedgerCrypto.seal(JSONEncoder().encode(payload), passphrase: "fixture-passphrase")
+            let lockPath = env.dir + "/home/prefs.json.keydrop-lock"
+            try FileManager.default.removeItem(atPath: lockPath)
+            try FileManager.default.createDirectory(atPath: lockPath, withIntermediateDirectories: false)
+            var report = ""
+            do { report = try core.importLedger(encrypted, passphrase: "fixture-passphrase") }
+            catch { t.expect(false, "已提交迁移不应因偏好保存失败而抛出整体失败") }
+            t.equal(HistoryStore().find(idPrefix: record.id)?.key, record.key, "迁移记录已实际落盘")
+            t.contains(report, "新增 1 条", "保留迁移计数")
+            t.contains(report, "偏好保存失败", "单独报告偏好错误")
+            t.contains(report, "仅本次生效", "不把未持久化的目标开关描述为已保存")
+            t.equal(core.prefs.useCPA, true, "本次会话仍应用导出开关")
+            t.equal(env.read("home/prefs.json"), originalPrefs, "保存失败不破坏原偏好文件")
+            try FileManager.default.removeItem(atPath: lockPath)
+            let retried = try core.importLedger(encrypted, passphrase: "fixture-passphrase")
+            t.expect(!retried.contains("偏好保存失败"), "解除写入故障后可重新保存偏好")
+            t.equal(core.history.snapshot().filter { $0.id == record.id }.count, 1, "重试不重复添加已提交记录")
+            t.expect(env.read("home/prefs.json") != originalPrefs, "重试持久化新开关")
+        }
+        h.runSuite("LedgerTransfer.preference warning does not hide ledger write failure") { t in
+            let env = try TestEnv("ledger-migrate-write-failure")
+            defer { env.cleanup() }
+            let core = Core()
+            let record = HistoryTests.entry("migrate-write-failure", ts: 1)
+            let payload = LedgerPayload(schemaVersion: LedgerCrypto.currentSchemaVersion, exportedAt: 1,
+                                        appVersion: "fixture", entries: [record], switches: nil)
+            let encrypted = try LedgerCrypto.seal(JSONEncoder().encode(payload), passphrase: "fixture-passphrase")
+            try FileManager.default.createDirectory(atPath: env.dir + "/home/history.json.keydrop-lock",
+                                                    withIntermediateDirectories: true)
+            var failed = false
+            do { _ = try core.importLedger(encrypted, passphrase: "fixture-passphrase") }
+            catch { failed = true }
+            t.expect(failed, "账本写入失败继续抛错")
+            t.expect(!env.fileExists("home/history.json"), "不会产生已提交账本")
+            t.expect(!core.history.presentationSnapshot().contains { $0.id == record.id }, "失败条目不发布到界面快照")
+        }
         h.runSuite("LedgerTransfer.feed retains omitted model selections") { t in
             let env = try TestEnv("ledger-feed-omitted-models")
             defer { env.cleanup() }

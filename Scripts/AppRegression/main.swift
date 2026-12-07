@@ -9,6 +9,7 @@ let testDir = NSTemporaryDirectory() + "KeyDropAppTests-" + UUID().uuidString
 setenv("KEYDROP_HOME", testDir, 1)
 setenv("KEYDROP_CC_DB", testDir + "/absent.db", 1)
 setenv("KEYDROP_CPA_CONFIG", testDir + "/absent.yaml", 1)
+setenv("KEYDROP_CLASH_PROFILES", testDir + "/clash-profiles", 1)
 setenv("DSH_HOME", testDir + "/dsh", 1)
 setenv("KEYDROP_DSH_SETTINGS", testDir + "/dsh/settings.yaml", 1)
 setenv("KEYDROP_DSH_CREDENTIALS", testDir + "/dsh/credentials.yaml", 1)
@@ -284,6 +285,58 @@ Task { @MainActor in
     check(!importedState.statusOK && importedState.highlightID == importedEntry?.id
           && importedState.highlightPulse == firstPulse + 2 && importedState.historyQuery.isEmpty
           && importedState.historyFilter == .all, "重复凭据报错也清空筛选并定位已有 Provider")
+
+    let clashState = AppState()
+    let clashFixture = ClashProxy(name: "clash-save-warning-fixture", type: "vless", server: "fixture.invalid",
+                                   port: 443, uuid: "00000000-0000-0000-0000-000000000001", sni: "fixture.invalid")
+    let prefsLock = testDir + "/prefs.json.keydrop-lock"
+    if FileManager.default.fileExists(atPath: prefsLock) {
+        try! FileManager.default.removeItem(atPath: prefsLock)
+    }
+    try! FileManager.default.createDirectory(atPath: prefsLock, withIntermediateDirectories: false)
+    clashState.historyQuery = "旧搜索"; clashState.historyFilter = .available
+    clashState.openClashPreview([clashFixture])
+    clashState.doAddClashProxies()
+    let clashFinished = await waitUntil { !clashState.isBusy }
+    let clashEntry = Core.shared.history.presentationSnapshot().first { $0.raw == clashFixture.name }
+    let clashFileExists = clashEntry?.clashFile.map {
+        FileManager.default.fileExists(atPath: testDir + "/clash-profiles/" + $0)
+    } ?? false
+    check(clashFinished && clashEntry != nil && clashFileExists, "偏好保存失败前节点配置和历史记录已提交")
+    check(clashState.statusOK && clashState.statusText.contains("偏好保存失败"),
+          "Clash 已提交导入附带偏好警告，不误报整个导入失败")
+    check(clashState.highlightID == clashEntry?.id && clashState.historyFilter == .all && clashState.historyQuery.isEmpty,
+          "Clash 偏好警告不跳过记录定位，也不会被旧筛选隐藏")
+    check(clashState.busyLabel.isEmpty && !clashState.clashPreviewShown, "Clash 异常分支复位导入状态")
+    try! FileManager.default.removeItem(atPath: prefsLock)
+
+    clashState.historyQuery = "旧节点搜索"; clashState.historyFilter = .dead
+    clashState.openClashPreview([clashFixture])
+    clashState.doAddClashProxies()
+    let normalClashFinished = await waitUntil { !clashState.isBusy }
+    let normalClashEntry = Core.shared.history.presentationSnapshot().first { $0.id == clashState.highlightID }
+    check(normalClashFinished && clashState.statusOK && !clashState.statusText.contains("偏好保存失败")
+          && normalClashEntry?.raw == clashFixture.name && normalClashEntry?.id != clashEntry?.id,
+          "Clash 普通预览导入成功创建并定位新记录")
+    check(clashState.historyQuery.isEmpty && clashState.historyFilter == .all && clashState.busyLabel.isEmpty,
+          "Clash 普通导入清空旧筛选并释放 busy 状态")
+
+    let blockedProfiles = testDir + "/blocked-clash-profiles"
+    try! Data("fixture".utf8).write(to: URL(fileURLWithPath: blockedProfiles))
+    setenv("KEYDROP_CLASH_PROFILES", blockedProfiles, 1)
+    let historyCountBeforeFailure = Core.shared.history.presentationSnapshot().count
+    let pulseBeforeFailure = clashState.highlightPulse
+    clashState.historyQuery = "保留失败搜索"; clashState.historyFilter = .dead
+    clashState.openClashPreview([clashFixture])
+    clashState.doAddClashProxies()
+    let failedClashFinished = await waitUntil { !clashState.isBusy }
+    check(failedClashFinished && !clashState.statusOK && clashState.statusText.contains("Clash 导入失败")
+          && Core.shared.history.presentationSnapshot().count == historyCountBeforeFailure,
+          "Clash 目标写入失败仍报错，不创建成功记录")
+    check(clashState.highlightPulse == pulseBeforeFailure && clashState.historyQuery == "保留失败搜索"
+          && clashState.historyFilter == .dead && clashState.busyLabel.isEmpty && !clashState.clashPreviewShown,
+          "Clash 目标失败保留筛选、不触发成功定位并释放 busy 状态")
+    setenv("KEYDROP_CLASH_PROFILES", testDir + "/clash-profiles", 1)
 
     let updateDefaultsName = "KeyDropUpdaterTests-\(UUID().uuidString)"
     let updateDefaults = UserDefaults(suiteName: updateDefaultsName)!

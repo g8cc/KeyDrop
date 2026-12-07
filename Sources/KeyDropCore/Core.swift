@@ -2157,6 +2157,7 @@ public final class Core {
         if mode == .feed, !feedChanged.isEmpty {
             try history.updateAll(feedChanged)
         }
+        var prefsWarning = ""
         if mode == .migrate {
             prefs.useCC = payload.switches?.useCC ?? prefs.useCC
             prefs.useGrok = payload.switches?.useGrok ?? prefs.useGrok
@@ -2164,12 +2165,13 @@ public final class Core {
             prefs.useDSH = payload.switches?.useDSH ?? prefs.useDSH
             prefs.useMagpie = payload.switches?.useMagpie ?? prefs.useMagpie
             prefs.cpaResident = payload.switches?.cpaResident ?? prefs.cpaResident
-            try prefs.save()
+            do { try prefs.save() }
+            catch { prefsWarning = "\n⚠ 偏好保存失败（账本记录已保存，目标开关仅本次生效）: \(error.localizedDescription)" }
         }
         if mode == .feed {
             return "同步: 新增 \(added) 条,更新 \(updatedFromFeed) 条,本机较新保留 \(skippedLocalNewer) 条,墓碑传播 \(tombstonePropagated) 条,已删除跳过 \(skippedTombstone) 条"
         }
-        return "导入: 新增 \(added) 条,已存在跳过 \(skippedExisting) 条,同 key 跳过 \(skippedSameKey) 条,已删除跳过 \(skippedTombstone) 条;目标开关已按导出值应用。跑「产物重放」把各工具的配置在本机重建。"
+        return "导入: 新增 \(added) 条,已存在跳过 \(skippedExisting) 条,同 key 跳过 \(skippedSameKey) 条,已删除跳过 \(skippedTombstone) 条;目标开关已按导出值应用。跑「产物重放」把各工具的配置在本机重建。" + prefsWarning
     }
 
     /// 产物重放:把账本里 active 条目的产物按 targets 在本机重写一遍。

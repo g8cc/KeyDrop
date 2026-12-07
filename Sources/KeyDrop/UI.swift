@@ -523,8 +523,10 @@ final class AppState: ObservableObject {
                         clashFile: r.fileName
                     )
                     try Core.shared.history.append(entry)
-                    try Core.shared.prefs.save()
-                    return (message: r.message, id: entry.id)
+                    var lines = [r.message]
+                    do { try Core.shared.prefs.save() }
+                    catch { lines.append("⚠ 偏好保存失败: \(error.localizedDescription)") }
+                    return (message: lines.joined(separator: "\n"), id: entry.id)
                 }
                 setStatus(r.message, ok: true)
                 revealHistoryEntry(r.id)
