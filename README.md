@@ -166,6 +166,7 @@ KeyDrop image "一只赛博朋克猫" --size 1024x1024
 make test                         # 全量核心回归,使用隔离临时目录与本机 HTTP mock
 bash Scripts/test-app.sh           # AppKit 窗口与 UI 状态回归
 bash Scripts/benchmark.sh          # release 模式历史裁剪基准,校验前后结果一致
+bash Scripts/benchmark-scroll.sh --check # 134 个模拟 Provider 的原生离屏滚动 CPU 回归（不访问真实服务）
 KEYDROP_TEST_FILTER=History .build/debug/KeyDropTestRunner  # 按套件名筛选
 ```
 

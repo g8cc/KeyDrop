@@ -40,6 +40,21 @@ func capturePickerOutput(_ body: () -> [String]?) throws -> ([String]?, String) 
 
 let failedCPA = ProbePoint(t: Date().timeIntervalSince1970, ms: 120, ok: true, cpa: false)
 let passedUpstream = ProbePoint(t: failedCPA.t, ms: 120, ok: true)
+let compactStrip = CompactMonitorStripView(frame: NSRect(x: 0, y: 0, width: 123, height: 14))
+compactStrip.configure(log: [failedCPA], slots: 14, cellWidth: 6, height: 14, providerContext: "fixture-provider")
+check(compactStrip.points == [failedCPA], "紧凑监控格条保留原始探测点")
+check(compactStrip.tooltip(forSlot: 0) == "fixture-provider · 该周期未采集", "左侧未采集格仍有逐格提示")
+check(compactStrip.tooltip(forSlot: 13).contains("CPA 链路失败") &&
+      compactStrip.tooltip(forSlot: 13).contains("uptime 0%"), "右侧最新格按真实 CPA 结果显示提示")
+check(compactStrip.tooltip(forSlot: -1).isEmpty && compactStrip.tooltip(forSlot: 14).isEmpty,
+      "格条边界外不访问探测数组")
+let stripLog = (0..<30).map { ProbePoint(t: Double($0), ms: 10, ok: $0 >= 16, cpa: true) }
+compactStrip.configure(log: stripLog, slots: 14, cellWidth: 6, height: 14, providerContext: "updated-provider")
+check(compactStrip.points == Array(stripLog.suffix(14)), "超过格数时只绘制最近 14 点")
+check(compactStrip.tooltip(forSlot: 13).contains("updated-provider") &&
+      compactStrip.tooltip(forSlot: 13).contains("uptime 47%"), "更新上下文且通过率仍基于完整历史，不只截取可见点")
+compactStrip.configure(log: [], slots: 0, cellWidth: 6, height: 14, providerContext: nil)
+check(compactStrip.points.isEmpty && compactStrip.tooltip(forSlot: 0).isEmpty, "空记录/零格数安全渲染")
 let passedCPA = ProbePoint(t: failedCPA.t, ms: 120, ok: true, cpa: true)
 let failedUpstream = ProbePoint(t: failedCPA.t, ms: nil, ok: false, cpa: true)
 check(StatusCell.cellColor(failedCPA) == StatusCell.fail, "CPA 链路失败的监控格不能显示绿色")

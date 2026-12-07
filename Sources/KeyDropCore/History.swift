@@ -36,7 +36,36 @@ public struct CredentialProbePoint: Codable, Equatable {
     }
 }
 
+/// 每个值的副本可共享有界缓存；每次查找均比较完整输入，编辑/轮换后不会沿用旧身份。
+/// 只缓存纯计算，不缓存 Parser.parse 对文件/zip 的读取结果，也不写入账本。
+private final class HistoryIdentityCache {
+    private let lock = NSLock()
+    private var raw: String?
+    private var rawKeys: [String] = []
+    private var configurationInput: [String]?
+    private var configurationID = ""
+
+    func keys(in text: String) -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        if raw != text {
+            rawKeys = Parser.extractAllKeys(text)
+            raw = text
+        }
+        return rawKeys
+    }
+
+    func configuration(_ input: [String], compute: () -> String) -> String {
+        lock.lock(); defer { lock.unlock() }
+        if configurationInput != input {
+            configurationID = compute()
+            configurationInput = input
+        }
+        return configurationID
+    }
+}
+
 public struct HistoryEntry: Codable {
+    private let identityCache = HistoryIdentityCache()
     private enum CodingKeys: String, CodingKey {
         case id, ts, raw, format, name, url, model, models, key, keyMasked, targets
         case probeEnabled, probePolicyUpdatedAt
@@ -90,7 +119,7 @@ public struct HistoryEntry: Codable {
         if let poolKeys {
             candidates = poolKeys
         } else if isCredentialPool || explicitKey?.isEmpty != false {
-            candidates = Parser.extractAllKeys(raw)
+            candidates = identityCache.keys(in: raw)
             if candidates.isEmpty, let parsed = try? Parser.parse(raw), let key = parsed.key {
                 candidates = [key]
             }
@@ -154,10 +183,13 @@ public struct HistoryEntry: Codable {
     public var modelProbeLog: [String: [ProbePoint]]?
 
     public var probeConfigurationID: String {
-        let values = [Parser.normalizeURL(url ?? "") ?? url ?? "", apiStyle ?? "openai",
-                      targets.contains("cpa") ? (cpaConfigPath ?? "cpa") : ""] + credentialKeys
-        let data = (try? JSONEncoder().encode(values)) ?? Data()
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let input = [url ?? "", apiStyle ?? "openai",
+                     targets.contains("cpa") ? (cpaConfigPath ?? "cpa") : ""] + credentialKeys
+        return identityCache.configuration(input) {
+            var values = input
+            values[0] = Parser.normalizeURL(values[0]) ?? values[0]
+            return Self.digestString((try? JSONEncoder().encode(values)) ?? Data())
+        }
     }
 
     public func scopedProbePoints(_ points: [String: ProbePoint]) -> [String: ProbePoint] {
@@ -168,7 +200,13 @@ public struct HistoryEntry: Codable {
     }
 
     public static func credentialID(_ key: String) -> String {
-        SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        digestString(Data(key.utf8))
+    }
+
+    private static func digestString(_ data: Data) -> String {
+        let hex = Array("0123456789abcdef".utf8)
+        let bytes = SHA256.hash(data: data).flatMap { [hex[Int($0 >> 4)], hex[Int($0 & 15)]] }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     public var credentialStatus: ModelStatus { credentialEvidence.status }
@@ -258,8 +296,9 @@ public struct HistoryEntry: Codable {
     /// 上游与转发链路分别展示；CPA 未采样不能抹掉已完成的上游验证。
     public var upstreamModelStatus: ModelStatus {
         let scope = probeConfigurationID
-        let points = configuredModels.compactMap { latestCurrentProbe(for: $0, scope: scope) }
-        return ModelStatus(total: configuredModels.count,
+        let models = configuredModels
+        let points = models.compactMap { latestCurrentProbe(for: $0, scope: scope) }
+        return ModelStatus(total: models.count,
                            passed: points.filter { $0.ok }.count,
                            failed: points.filter { !$0.ok }.count)
     }
@@ -459,7 +498,8 @@ public struct HistoryEntry: Codable {
     }
 
     public var healthColor: (ok: Bool, dead: Bool) {
-        (availability == .available || availability == .proxyAvailable, availability == .dead)
+        let status = availability
+        return (status == .available || status == .proxyAvailable, status == .dead)
     }
 
     public init(

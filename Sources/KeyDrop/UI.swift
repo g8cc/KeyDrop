@@ -1256,6 +1256,7 @@ struct HistoryRow: View {
     }
 
     var body: some View {
+        let launch = appLaunch
         let displayModels = entry.configuredModels
         // 多 key 条目账本不落 key 字段(只记「N 个 key」),凭据能从 raw 恢复,
         // 所以按钮可见性也必须走 extractKey —— 否则 v1.4.51 修好的重测/curl 在这类行上根本点不到
@@ -1377,7 +1378,7 @@ struct HistoryRow: View {
                                     }
                                     .buttonStyle(.borderless)
                                     .foregroundStyle(Color(red: 0.22, green: 0.58, blue: 0.40))
-                                    .help("点击复制，去 \(appLaunch?.cmd ?? "AI 客户端") /model 粘贴即可唯一定位")
+                                    .help("点击复制，去 \(launch?.cmd ?? "AI 客户端") /model 粘贴即可唯一定位")
                                     Spacer(minLength: 4)
                                     modelSparkline(m)
                                 }
@@ -1517,7 +1518,7 @@ struct HistoryRow: View {
                             .disabled(busy)
                             .help("\(providerContext) · 重新同步 DSH")
                         }
-                        if let app = appLaunch {
+                        if let app = launch {
                             Button {
                                 onLaunchApp(entry.id, app.cmd)
                             } label: {
@@ -3008,9 +3009,23 @@ struct MonitorSparkline: View {
     var context: String? = nil
     @State private var pulsing = false
 
+    @ViewBuilder
     var body: some View {
-        let points = Array(log.suffix(slots))
-        let pad = slots - points.count   // 左侧未采集的灰格(时间轴:最新在右)
+        // 行内固定尺寸格条用一个原生视图绘制，避免每模型创建 14 组布局/帮助视图。
+        // 总览的自适应宽度和最新格脉冲继续沿用下方 SwiftUI 实现。
+        if let cellWidth, !pulseLatest {
+            CompactMonitorStrip(log: log, slots: max(0, slots), cellWidth: cellWidth,
+                                height: height, context: context)
+                .frame(width: CGFloat(max(0, slots)) * cellWidth + CGFloat(max(0, slots - 1)) * 3,
+                       height: height)
+        } else {
+            cells
+        }
+    }
+
+    private var cells: some View {
+        let points = Array(log.suffix(max(0, slots)))
+        let pad = max(0, slots) - points.count   // 左侧未采集的灰格(时间轴:最新在右)
         return HStack(spacing: 3) {
             ForEach(0..<max(pad, 0), id: \.self) { _ in
                 RoundedRectangle(cornerRadius: 2)
@@ -3032,6 +3047,110 @@ struct MonitorSparkline: View {
         MonitorPresentation.uptimePercent(log)
     }
 
+}
+
+/// 固定宽度格条的原生绘制与逐格帮助；时间字符串仅在真正悬停时生成。
+struct CompactMonitorStrip: NSViewRepresentable {
+    let log: [ProbePoint]
+    let slots: Int
+    let cellWidth: CGFloat
+    let height: CGFloat
+    let context: String?
+
+    func makeNSView(context: Context) -> CompactMonitorStripView {
+        CompactMonitorStripView()
+    }
+
+    func updateNSView(_ view: CompactMonitorStripView, context: Context) {
+        view.configure(log: log, slots: slots, cellWidth: cellWidth, height: height,
+                       providerContext: self.context)
+    }
+}
+
+final class CompactMonitorStripView: NSView, NSViewToolTipOwner {
+    private(set) var points: [ProbePoint] = []
+    private var slots = 0
+    private var cellWidth: CGFloat = 0
+    private var cellHeight: CGFloat = 0
+    private var providerContext: String?
+    private var uptime: Int?
+    private var toolTipSlots: [NSView.ToolTipTag: Int] = [:]
+    private var toolTipBounds = NSRect.zero
+
+    override var isFlipped: Bool { true }
+
+    func configure(log: [ProbePoint], slots: Int, cellWidth: CGFloat, height: CGFloat,
+                   providerContext: String?) {
+        let points = Array(log.suffix(max(0, slots)))
+        let uptime = MonitorPresentation.uptimePercent(log)
+        guard self.points != points || self.slots != slots || self.cellWidth != cellWidth
+                || cellHeight != height || self.providerContext != providerContext || self.uptime != uptime else { return }
+        self.points = points
+        self.slots = max(0, slots)
+        self.cellWidth = cellWidth
+        cellHeight = height
+        self.providerContext = providerContext
+        self.uptime = uptime
+        setAccessibilityElement(true)
+        setAccessibilityRole(.image)
+        setAccessibilityLabel((providerContext.map { $0 + " · " } ?? "") + "历史探测记录")
+        setAccessibilityValue("\(self.slots) 个采样周期" + (uptime.map { " · 通过率 \($0)%" } ?? " · 尚无探测记录"))
+        rebuildToolTips()
+        needsDisplay = true
+    }
+
+    override func layout() {
+        super.layout()
+        if toolTipBounds != bounds { rebuildToolTips() }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        if toolTipBounds != bounds { rebuildToolTips() }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    private func cellRect(_ index: Int) -> NSRect {
+        NSRect(x: CGFloat(index) * (cellWidth + 3), y: 0, width: cellWidth, height: cellHeight)
+    }
+
+    private func rebuildToolTips() {
+        removeAllToolTips()
+        toolTipSlots.removeAll(keepingCapacity: true)
+        toolTipBounds = bounds
+        for index in 0..<slots {
+            let rect = cellRect(index).intersection(bounds)
+            if !rect.isEmpty { toolTipSlots[addToolTip(rect, owner: self, userData: nil)] = index }
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let padding = slots - points.count
+        for index in 0..<slots {
+            let rect = cellRect(index)
+            guard rect.intersects(dirtyRect) else { continue }
+            let color = index < padding ? StatusCell.pending : StatusCell.cellColor(points[index - padding])
+            NSColor(color).setFill()
+            NSBezierPath(roundedRect: rect, xRadius: 2, yRadius: 2).fill()
+        }
+    }
+
+    func tooltip(forSlot index: Int) -> String {
+        guard index >= 0, index < slots else { return "" }
+        let prefix = providerContext.map { $0 + " · " } ?? ""
+        let pointIndex = index - (slots - points.count)
+        guard pointIndex >= 0 else { return prefix + "该周期未采集" }
+        return prefix + StatusCell.hoverText(points[pointIndex], uptime: uptime)
+    }
+
+    func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag,
+              point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
+        toolTipSlots[tag].map { tooltip(forSlot: $0) } ?? ""
+    }
 }
 
 /// 单个状态格:颜色编码 + 最新格脉冲(当前采集周期呼吸闪烁,status page 惯例)
@@ -3088,10 +3207,14 @@ struct StatusCell: View {
         return okTooSlow
     }
 
+    private static let hoverTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM-dd HH:mm:ss"
+        return formatter
+    }()
+
     static func hoverText(_ p: ProbePoint, uptime: Int?) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm:ss"
-        let time = f.string(from: Date(timeIntervalSince1970: p.t))
+        let time = hoverTimeFormatter.string(from: Date(timeIntervalSince1970: p.t))
         let up = uptime.map { " · uptime \($0)%" } ?? ""
         let cpa = p.cpa.map { $0 ? " · CPA 链路通过" : " · CPA 链路失败" } ?? " · 本次未测 CPA"
         if p.ok, let ms = p.ms, ms.isFinite, ms >= 0, ms < 1e9 {
