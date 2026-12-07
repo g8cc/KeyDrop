@@ -250,7 +250,7 @@ public enum AuthenticityProbe {
                 "max_tokens": 600,
                 "messages": [["role": "user", "content": prompt]]
             ])
-            let o = NetSync.run(session: s, request: req, timeout: timeout)
+            let o = NetSync.run(session: s, request: req, timeout: timeout, probe: true)
             let status = NetSync.statusCode(o)
             // 同 host 的备用协议路径必同败:不可达直接放弃本次鉴定,不再等满剩余超时
             if status == 0, NetSync.isUnreachable(o) { return nil }
@@ -277,7 +277,7 @@ public enum AuthenticityProbe {
                 "max_tokens": 600,
                 "messages": [["role": "user", "content": prompt]]
             ])
-            let o = NetSync.run(session: s, request: req, timeout: timeout)
+            let o = NetSync.run(session: s, request: req, timeout: timeout, probe: true)
             let status = NetSync.statusCode(o)
             // 同 host 的备用协议路径必同败:不可达直接放弃本次鉴定,不再等满剩余超时
             if status == 0, NetSync.isUnreachable(o) { return nil }

@@ -2,6 +2,7 @@ import Foundation
 
 /// 一份历史快照只排序一次,各分区互斥。搜索条件预先分词,不在每行重新解析。
 public struct HistorySections {
+    public private(set) var probeDisabled: [HistoryEntry] = []
     public private(set) var available: [HistoryEntry] = []
     public private(set) var attention: [HistoryEntry] = []
     public private(set) var unverified: [HistoryEntry] = []
@@ -26,6 +27,8 @@ public struct HistorySections {
                 guard terms.allSatisfy({ haystack.contains($0) }) else { continue }
             }
             switch availability {
+            case .probeDisabled:
+                if probeDisabled.count < limit { probeDisabled.append(e) }
             case .dead, .error:
                 if dead.count < limit { dead.append(e) }
             case .quota:

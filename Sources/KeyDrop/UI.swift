@@ -99,6 +99,7 @@ enum VerifyPresentation {
 
     static func tooltip(entry: HistoryEntry, latest: String?) -> String {
         var lines: [String] = []
+        if !entry.isProbeEnabled { lines.append("此 provider 已禁用探测；下方仅为历史鉴定结果") }
         lines.append("真伪鉴定 = 能力阶梯实测:随机算术/字母计数/排名逻辑题,程序判定答案,每次新题不可背(非指纹检测)")
         if let vv = entry.verifyVerdicts, !vv.isEmpty {
             for (m, v) in vv.sorted(by: { $0.key < $1.key }) {
@@ -125,6 +126,7 @@ final class AppState: ObservableObject {
     }
 
     @Published var input = ""
+    @Published var importAllowProbes = true
     @Published var statusText = ""
     @Published var statusOK = true
     @Published var historyVersion = 0
@@ -319,6 +321,7 @@ final class AppState: ObservableObject {
             return
         }
         guard assumeBusy || !isBusy else { return }
+        let allowProbes = importAllowProbes
         let operation = (assumeBusy ? importOperation : nil) ?? beginImport()
         isBusy = true
         busyLabel = "解析内容…"
@@ -334,7 +337,7 @@ final class AppState: ObservableObject {
                     cpaOverride: Prefs.shared.useCPA,
                     dshOverride: Prefs.shared.useDSH,
                     magpieOverride: Prefs.shared.useMagpie,
-                    operation: operation
+                    operation: operation, allowProbes: allowProbes
                 ) { options in
                     self.pickModelsSync(options, operation: operation)
                 }
@@ -525,7 +528,7 @@ final class AppState: ObservableObject {
     /// - Parameter model: 指定模型;nil = 第一个未鉴定的模型(全鉴定过取第一个)
     func doVerify(_ id: String, model: String? = nil) {
         guard verifyingModel == nil else { return }
-        guard let entry = core.history.find(idPrefix: id) else { return }
+        guard let entry = core.history.find(idPrefix: id), entry.isProbeEnabled else { return }
         let models = (entry.models ?? (entry.model.map { [$0] } ?? []))
         guard let url = entry.url, !url.isEmpty,
               let key = Core.shared.extractKey(entry), !key.isEmpty,
@@ -548,21 +551,30 @@ final class AppState: ObservableObject {
             }
             // find + update(全量历史落盘,flock)在后台做:大账本下同步写会让
             // 主线程卡几十到上百毫秒(与 doAddClashProxies 同一处理)
-            let (verdict, lines) = try await runOffPool { () -> (String, [String]) in
-                let report = AuthenticityProbe.run(base: url, key: key, model: target,
-                                                   proxy: Core.shared.proxyForHealthPublic(), timeout: 40)
-                if var e = self.core.history.find(idPrefix: id) {
-                    var v = e.verifyVerdicts ?? [:]
-                    v[target] = report.verdict
-                    e.verifyVerdicts = v
-                    e.verifyVerdict = report.verdict
-                    try? self.core.history.update(e)
+            do {
+                let result = try await runOffPool {
+                    try Core.shared.probeAuthenticity(entryIDPrefix: id, model: target)
                 }
-                return (report.verdict, report.lines)
+                verifyVerdicts[id] = result.report.verdict
+                verifyReports[id] = result.report.lines
+            } catch {
+                verifyReports[id] = [error.localizedDescription]
+                setStatus(error.localizedDescription, ok: false)
             }
-            verifyVerdicts[id] = verdict
-            verifyReports[id] = lines
             historyVersion += 1
+        }
+    }
+
+    func setProbeEnabled(_ id: String, enabled: Bool) {
+        Task { @MainActor in
+            do {
+                let updated = try await runOffPool {
+                    try Core.shared.setProbeEnabled(entryIDPrefix: id, enabled: enabled)
+                }
+                if editTarget?.id == id { editTarget = updated }
+                historyVersion += 1
+                setStatus(enabled ? "已允许此 provider 探测，可点击 ↻ 重测" : "已禁用此 provider 探测；自动巡检和手动验证均已停用", ok: true)
+            } catch { setStatus("修改探测开关失败: \(error.localizedDescription)", ok: false) }
         }
     }
 
@@ -1120,7 +1132,7 @@ enum MonitorPresentation {
     static let refreshActionLabel = "可用性重测"
 
     static func cpaBadgeLabel(_ entry: HistoryEntry) -> String? {
-        guard entry.cpaStatusLabel != nil else { return nil }
+        guard entry.isProbeEnabled, entry.cpaStatusLabel != nil else { return nil }
         return entry.currentCPAResult.map { $0 ? "CPA ✓" : "CPA ⚠" } ?? "CPA 待验证"
     }
 
@@ -1218,6 +1230,7 @@ struct HistoryRow: View {
     let onReimport: () -> Void
     let onEdit: () -> Void
     let highlighted: Bool
+    var onSetProbeEnabled: (String, Bool) -> Void = { _, _ in }
     @State private var showDeleteConfirm = false
     @State private var hovered = false
     @State private var flashOpacity: Double = 1
@@ -1254,7 +1267,7 @@ struct HistoryRow: View {
             case .available, .proxyAvailable: return Color(red: 0.28, green: 0.68, blue: 0.42)
             case .partial, .retry, .quota, .chainError, .syncError, .poolPartial: return Color(red: 0.93, green: 0.68, blue: 0.20)
             case .error, .dead: return Color(red: 0.86, green: 0.28, blue: 0.24)
-            case .dshOnly, .unverified, .reachable, .chainUnverified, .inactive: return Color.secondary.opacity(0.65)
+            case .probeDisabled, .dshOnly, .unverified, .reachable, .chainUnverified, .inactive: return Color.secondary.opacity(0.65)
             }
         }()
         let detail = entry.displayHealthDetail.map { "\n" + String($0.prefix(240)) } ?? ""
@@ -1331,6 +1344,10 @@ struct HistoryRow: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
 
+                    if !entry.isProbeEnabled {
+                        Text("已禁用所有探测 · 下方采样为历史结果")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
                     if let credentials = entry.credentialStatusLabel {
                         Text(credentials).font(.system(size: 10)).foregroundStyle(.secondary)
                     }
@@ -1378,6 +1395,18 @@ struct HistoryRow: View {
 
                 if entry.status == "active" {
                     HStack(spacing: 10) {
+                        if entry.url != nil && !entry.isDSHOnly {
+                            Button { onSetProbeEnabled(entry.id, !entry.isProbeEnabled) } label: {
+                                Image(systemName: entry.isProbeEnabled ? "pause.circle" : "play.circle")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(entry.isProbeEnabled ? "禁用此 provider 探测" : "允许此 provider 探测")
+                            .help(entry.isProbeEnabled
+                                ? "禁用此 provider 的所有探测；其他 provider 照常探测"
+                                : "已禁用探测；点击重新允许（不会立即发起请求）")
+                        }
                         if testable {
                             Button {
                                 onVerify(entry.id)
@@ -1389,12 +1418,13 @@ struct HistoryRow: View {
                                 } else {
                                     Image(systemName: "checkmark.seal")
                                         .font(.system(size: 12, weight: .medium))
-                                        .foregroundStyle(VerifyPresentation.color(verifyVerdict)
-                                            ?? Color(red: 0.45, green: 0.45, blue: 0.52))
+                                        .foregroundStyle(entry.isProbeEnabled
+                                            ? (VerifyPresentation.color(verifyVerdict) ?? Color(red: 0.45, green: 0.45, blue: 0.52))
+                                            : Color.secondary.opacity(0.45))
                                 }
                             }
                             .buttonStyle(.borderless)
-                            .disabled(verifyRunning || busy)
+                            .disabled(verifyRunning || busy || !entry.isProbeEnabled)
                             .accessibilityLabel(VerifyPresentation.actionLabel)
                             .help(VerifyPresentation.tooltip(entry: entry, latest: verifyVerdict))
 
@@ -1441,13 +1471,13 @@ struct HistoryRow: View {
                                 } else {
                                     Image(systemName: "arrow.clockwise")
                                         .font(.system(size: 12, weight: .medium))
-                                        .foregroundStyle(Color(red: 0.28, green: 0.48, blue: 0.82))
+                                        .foregroundStyle(entry.isProbeEnabled ? Color(red: 0.28, green: 0.48, blue: 0.82) : Color.secondary.opacity(0.45))
                                 }
                             }
                             .buttonStyle(.borderless)
-                            .disabled(refreshing || busy)
+                            .disabled(refreshing || busy || !entry.isProbeEnabled)
                             .accessibilityLabel(MonitorPresentation.refreshActionLabel)
-                            .help(refreshing ? "测试中…" : "可用性重测：验证上游和适用的 CPA 链路，并更新模型列表")
+                            .help(!entry.isProbeEnabled ? "此 provider 已禁用探测，请先开启「允许探测」" : (refreshing ? "测试中…" : "可用性重测：验证上游和适用的 CPA 链路，并更新模型列表"))
 
                             Menu {
                                 Section("同步到…") {
@@ -1831,6 +1861,7 @@ struct HelpView: View {
                         item("Codex 特殊:其配置不支持代理字段。被墙网关导入 codex 后,请在 cc-switch「代理」面板开启 Codex 接管,或启动 codex 前 export HTTPS_PROXY")
                     }
                     section("健康探测与清理", icon: "heart") {
+                        item("每条 provider 可独立禁用探测；站方禁止探测时请在导入前取消「允许探测」，或用行内暂停按钮。关闭后不会获取模型列表或进行真伪鉴定")
                         item("每小时自动探测。所选模型及适用的 CPA 链路通过后才进入「已验证可用」；部分失败或未验证会单列提示")
                         item("行内 ↻ 是可用性重测；认证章是真伪鉴定，只评估模型能力。上游与 CPA 分别计数，待验证表示尚缺少完整实测证据")
                         item("监控格从左到右记录历史，右侧最新。历史红格保留，当前分组按最新实测判断")
@@ -1898,15 +1929,18 @@ struct EditView: View {
         probeRunning = true
         probeVerdict = nil
         probeReport = []
-        let pid = entry.ccProviderID
         DispatchQueue.global(qos: .userInitiated).async {
-            let report = AuthenticityProbe.run(base: url, key: effectiveKey, model: model,
-                                               proxy: nil, timeout: 40)
+            let result = Result {
+                try Core.shared.previewAuthenticity(entryIDPrefix: entry.id, key: effectiveKey, model: model)
+            }
             DispatchQueue.main.async {
-                probeVerdict = report.verdict
-                probeReport = report.lines
+                switch result {
+                case .success(let report):
+                    probeVerdict = report.verdict
+                    probeReport = report.lines
+                case .failure(let error): probeReport = [error.localizedDescription]
+                }
                 probeRunning = false
-                _ = pid
             }
         }
     }
@@ -1931,16 +1965,22 @@ struct EditView: View {
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
+                Toggle("允许探测此 provider", isOn: Binding(
+                    get: { state.editTarget?.isProbeEnabled ?? true },
+                    set: { state.setProbeEnabled(entry.id, enabled: $0) }
+                ))
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11))
                 HStack(spacing: 6) {
                     TextField("模型(逗号分隔)", text: $state.editModelsText)
                         .font(.system(size: 12, design: .monospaced))
                         .textFieldStyle(.roundedBorder)
-                        .help("留空则不改动模型;填写后逐一自动验证(大小写敏感)")
+                        .help(entry.isProbeEnabled ? "留空则不改动模型;填写后逐一自动验证(大小写敏感)" : "已禁用探测，模型名称将直接保存，不做在线验证")
                     Button("勾选…") {
                         state.pickModelsForEdit()
                     }
                     .buttonStyle(.bordered)
-                    .disabled(state.isBusy)
+                    .disabled(state.isBusy || !entry.isProbeEnabled)
                     .help("探测该端点真实模型列表后勾选,不用手敲逗号")
                 }
                 HStack(spacing: 8) {
@@ -1954,7 +1994,7 @@ struct EditView: View {
                         }
                     }
                     .buttonStyle(.bordered).controlSize(.small)
-                    .disabled(probeRunning)
+                    .disabled(probeRunning || !entry.isProbeEnabled)
                     .help("能力阶梯探针:数学/计数/逻辑逐级实测该模型的真伪(约 6 次请求)")
                     if let verdict = probeVerdict {
                         Text("实测: \(verdict)")
@@ -1970,10 +2010,10 @@ struct EditView: View {
                         }
                     }
                 }
-                TextField("新 key(留空不改动;站方轮换 key 时填这里,保存前会实测)", text: $state.editKeyText)
+                TextField(entry.isProbeEnabled ? "新 key(留空不改动;站方轮换 key 时填这里,保存前会实测)" : "新 key(留空不改动;已禁用探测,直接保存)", text: $state.editKeyText)
                     .font(.system(size: 12, design: .monospaced))
                     .textFieldStyle(.roundedBorder)
-                    .help("轮换 key:验证通过后自动替换 cc-switch / Magpie / CPA / DSH / Grok 里的旧凭据")
+                    .help(entry.isProbeEnabled ? "轮换 key:验证通过后自动替换 cc-switch / Magpie / CPA / DSH / Grok 里的旧凭据" : "已禁用探测：直接替换同步目标中的凭据，不做在线验证")
                 TextField("名称(可选)", text: $state.editNameText)
                     .font(.system(size: 12))
                     .textFieldStyle(.roundedBorder)
@@ -1981,7 +2021,7 @@ struct EditView: View {
                     .font(.system(size: 12))
                     .textFieldStyle(.roundedBorder)
                 HStack {
-                    Text("保存后将自动重新验证，并同步到此条目已导入的目标")
+                    Text(entry.isProbeEnabled ? "保存后将自动重新验证，并同步到此条目已导入的目标" : "已禁用探测：直接保存并同步配置，凭据及模型不做在线验证")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -2119,6 +2159,7 @@ struct PanelView: View {
     @State private var showQuotaArea = false
     @State private var showAttentionArea = true
     @State private var showUnverifiedArea = true
+    @State private var showProbeDisabledArea = true
     @State private var showBulkDeleteConfirm = false
     @State private var pendingDeletionIDs: [String] = []
     @State private var searchText = ""
@@ -2204,6 +2245,11 @@ struct PanelView: View {
             Divider().opacity(0.35)
             VStack(spacing: 12) {
                 inputBlock
+                Toggle("允许探测此 provider（导入验证及后续巡检）", isOn: $state.importAllowProbes)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11))
+                    .disabled(state.isBusy)
+                    .help("站方不允许探测时，请在导入前取消勾选。模型需手动填写，不会自动获取列表或鉴定真伪。")
                 actionRow
                 statusArea
                 historyBlock
@@ -2622,7 +2668,8 @@ struct PanelView: View {
             },
             onReimport: { state.doReimport(e.id) },
             onEdit: { state.showEdit(e) },
-            highlighted: state.highlightID == e.id && state.highlightPulse > 0
+            highlighted: state.highlightID == e.id && state.highlightPulse > 0,
+            onSetProbeEnabled: { id, enabled in state.setProbeEnabled(id, enabled: enabled) }
         )
     }
 
@@ -2665,6 +2712,7 @@ struct PanelView: View {
             let items = sections.available
             let attention = sections.attention
             let unverified = sections.unverified
+            let probeDisabled = sections.probeDisabled
             let deads = sections.dead
             let quotas = sections.quota
             HStack(spacing: 6) {
@@ -2707,7 +2755,7 @@ struct PanelView: View {
                     .foregroundStyle(.secondary)
             }
             let searching = !searchText.trimmingCharacters(in: .whitespaces).isEmpty
-            if items.isEmpty && attention.isEmpty && unverified.isEmpty && deads.isEmpty && quotas.isEmpty && !searching {
+            if items.isEmpty && attention.isEmpty && unverified.isEmpty && deads.isEmpty && quotas.isEmpty && probeDisabled.isEmpty && !searching {
                 VStack(spacing: 6) {
                     Image(systemName: "tray")
                         .font(.system(size: 22))
@@ -2721,7 +2769,7 @@ struct PanelView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 22)
-            } else if items.isEmpty && attention.isEmpty && unverified.isEmpty && deads.isEmpty && quotas.isEmpty && searching {
+            } else if items.isEmpty && attention.isEmpty && unverified.isEmpty && deads.isEmpty && quotas.isEmpty && probeDisabled.isEmpty && searching {
                 VStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 22))
@@ -2752,6 +2800,14 @@ struct PanelView: View {
                                                      expanded: $showAttentionArea)
                                 if showAttentionArea || searching {
                                     ForEach(attention, id: \.id) { historyRow($0) }
+                                }
+                            }
+                            if !probeDisabled.isEmpty {
+                                historySectionHeader("已禁用探测", count: probeDisabled.count,
+                                                     detail: "按 provider 停用所有探测；可在客户端正常使用配置，当前可用性由客户端确认",
+                                                     expanded: $showProbeDisabledArea)
+                                if showProbeDisabledArea || searching {
+                                    ForEach(probeDisabled, id: \.id) { historyRow($0) }
                                 }
                             }
                             if !unverified.isEmpty {
@@ -2849,6 +2905,7 @@ struct PanelView: View {
                     .onChange(of: state.highlightPulse) { _, _ in
                         guard let id = state.highlightID else { return }
                         if attention.contains(where: { $0.id == id }) { showAttentionArea = true }
+                        if probeDisabled.contains(where: { $0.id == id }) { showProbeDisabledArea = true }
                         if unverified.contains(where: { $0.id == id }) { showUnverifiedArea = true }
                         if deads.contains(where: { $0.id == id }) {
                             showDeadArea = true

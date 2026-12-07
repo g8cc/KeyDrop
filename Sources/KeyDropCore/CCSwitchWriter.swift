@@ -94,7 +94,7 @@ public final class CCSwitchWriter {
         let wireApi = "responses"
         let fakeRunning = ProcessInfo.processInfo.environment["KEYDROP_FAKE_CC_RUNNING"] == "1"
         let deferActivation = !activate || ((appType == "claude" || appType == "codex") && Self.ccSwitchStateMayBeStale())
-        let supportsResponses = appType == "codex" && !fakeRunning
+        let supportsResponses = appType == "codex" && !fakeRunning && ProviderProbePolicy.isAllowed(base: url, key: key)
             ? APITester.supportsResponsesAPI(base: url, key: key, proxy: proxy) : true
         let apiFormat = supportsResponses ? "openai_responses" : "openai_chat"
 
@@ -108,7 +108,8 @@ public final class CCSwitchWriter {
         // history.append),收养时 url/key 取自行内、模型取自标记,无需反向解析配置。
         // 常驻入口(syncCPAResident* 的 meta="{}")与用户手写行没有此标记,永不触碰。
         var metaObj: [String: Any] = [
-            "keydrop": ["origin": "import", "models": opencodeModels]
+            "keydrop": ["origin": "import", "models": opencodeModels,
+                        "probeEnabled": ProviderProbePolicy.isAllowed(base: url, key: key)]
         ]
         if appType == "codex" {
             metaObj["commonConfigEnabled"] = false
@@ -810,7 +811,7 @@ try mergeEnvIntoClaudeSettings(claudeEnv(for: p, models: models, proxy: proxy))
         // 网络探测只对 codex 有意义(apiFormat 只写入 codex 的 meta);
         // 不加守卫时 self-heal 批量修复 claude/opencode 条目会逐个发网络请求,
         // 离线场景下每个都要等超时,整个修复流程卡死数分钟
-        let apiFormat = appType == "codex"
+        let apiFormat = appType == "codex" && entry.isProbeEnabled
             ? (APITester.supportsResponsesAPI(base: url, key: key, proxy: nil) ? "openai_responses" : "openai_chat")
             : "openai_responses"
         let meta = appType == "codex"
@@ -1478,6 +1479,7 @@ try mergeEnvIntoClaudeSettings(claudeEnv(for: p, models: models, proxy: proxy))
         public let key: String
         public let models: [String]
         public let createdAt: TimeInterval?
+        public let probeEnabled: Bool
     }
 
     public func orphanImports(claimed: Set<String>) throws -> [CCOrphanImport] {
@@ -1511,7 +1513,8 @@ try mergeEnvIntoClaudeSettings(claudeEnv(for: p, models: models, proxy: proxy))
                 url: url,
                 key: key,
                 models: models,
-                createdAt: createdAtMs.map { $0 / 1000 }
+                createdAt: createdAtMs.map { $0 / 1000 },
+                probeEnabled: marker["probeEnabled"] as? Bool ?? true
             ))
         }
         return out

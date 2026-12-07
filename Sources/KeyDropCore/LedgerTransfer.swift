@@ -78,7 +78,7 @@ public enum LedgerTransferError: LocalizedError {
 
 public enum LedgerCrypto {
     public static let magic = "keydrop-export"
-    public static let currentSchemaVersion = 1
+    public static let currentSchemaVersion = 2
     public static let iterations = 600_000
     static let marker = " …[已截断]… "
 
@@ -119,7 +119,7 @@ public enum LedgerCrypto {
             appendScalar(String(values.count))
             for value in values { appendScalar(value) }
         }
-        appendScalar("keydrop-ledger-fingerprint-v2")
+        appendScalar("keydrop-ledger-fingerprint-v3")
         appendScalar(String(entries.count))
         for entry in entries.sorted(by: { $0.id < $1.id }) {
             appendScalar(entry.id)
@@ -132,6 +132,7 @@ public enum LedgerCrypto {
             appendScalar(entry.status)
             appendScalar(entry.model)
             appendList(entry.models)
+            appendScalar(entry.isProbeEnabled ? "probe-enabled" : "probe-disabled")
             appendScalar(entry.apiStyle)
             appendScalar(entry.name)
             appendScalar(entry.note)

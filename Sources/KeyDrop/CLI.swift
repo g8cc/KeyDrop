@@ -28,6 +28,7 @@ enum CLI {
         var davExportPass: String? = nil
         var davSave = false
         var force = false
+        var allowProbes = true
         var dshOnly = false
         var appType: String? = nil
         var proxy: String? = nil
@@ -48,6 +49,7 @@ enum CLI {
             case "--magpie": magpieOverride = true
             case "--no-magpie": magpieOverride = false
             case "--force": force = true
+            case "--no-probe": allowProbes = false
             case "--dsh-only": dshOnly = true
             case "--yes", "-y": break
             case "--no-verify": noVerify = true
@@ -141,7 +143,8 @@ enum CLI {
                     force: force,
                     appType: appType ?? Core.defaultAppType,
                     appTypeForced: appType != nil,
-                    proxy: proxy ?? ProcessInfo.processInfo.environment["KEYDROP_PROXY"]
+                    proxy: proxy ?? ProcessInfo.processInfo.environment["KEYDROP_PROXY"],
+                    allowProbes: allowProbes
                 ) { models in
                     ModelPicker.pick(from: models, title: "测试通过,获取到 \(models.count) 个模型(空格勾选,可多选):") ?? []
                 }
@@ -197,6 +200,17 @@ enum CLI {
             print(out.isEmpty ? "(已关闭,或无需同步)" : out.joined(separator: "\n"))
             return 0
 
+        case "probe-off", "probe-on":
+            guard let id = remaining.first else {
+                print("用法: KeyDrop \(cmd) <记录 ID>")
+                return 2
+            }
+            do {
+                _ = try Core.shared.setProbeEnabled(entryIDPrefix: id, enabled: cmd == "probe-on")
+                print(cmd == "probe-on" ? "已允许此 provider 探测（未立即发起请求）" : "已禁用此 provider 的所有探测")
+                return 0
+            } catch { print(error.localizedDescription); return 1 }
+
         case "scan":
             // 全量强制健康探测:staleAfter=0 让所有 active 条目都重测,
             // 结果落盘后 UI 各分区随实际可用性更新
@@ -208,7 +222,7 @@ enum CLI {
             Core.shared.scanHealth(staleAfter: 0) { _ in sem.signal() }
             sem.wait()
             let active = Core.shared.history.snapshot().filter { $0.status == "active" }
-            let entries = active.filter { !$0.isDSHOnly && $0.url != nil && Core.shared.extractKey($0) != nil }
+            let entries = active.filter { $0.isProbeEnabled && !$0.isDSHOnly && $0.url != nil && Core.shared.extractKey($0) != nil }
             let skipped = active.count - entries.count
             var dead: [String] = [], quota: [String] = [], err: [String] = [], pending: [String] = []
             var ok = 0, demoted: [String] = []
@@ -766,11 +780,13 @@ enum CLI {
       KeyDrop --add "<内容>"         解析→测试→选模型→添加(明文/base64/JSON/zip路径/文件路径/curl命令)
                                       [--cc|--no-cc] [--grok|--no-grok] [--cpa|--no-cpa] [--cpa-config <path>]
                                        [--dsh|--no-dsh] [--magpie|--no-magpie] (Magpie 默认自动识别本机安装)
-                                       [--app claude|opencode|codex|grok] [--model 名称1,名称2] [--force 跳过测试]
+                                       [--app claude|opencode|codex|grok] [--model 名称1,名称2] [--force 跳过本次测试] [--no-probe 禁用此 provider 探测]
                                        [--proxy http://127.0.0.1:7890] (或环境变量 KEYDROP_PROXY)
       KeyDrop --parse "<内容>"       只看解析结果,不写入
       KeyDrop --list                 历史记录
-      KeyDrop scan                   全量强制健康探测,刷新各可用性分区
+      KeyDrop scan                   探测允许探测的 provider，刷新各可用性分区
+      KeyDrop probe-off <ID>          禁用此 provider 的全部探测
+      KeyDrop probe-on <ID>           重新允许探测（不会立即发起请求）
       KeyDrop proxy-pool             CPA OAuth 账号 × 代理池粘性自动绑定(--file 必填)
                                      [--file <代理列表>] [--auth-dir <路径>] [--type xai]
                                      [--target <检查URL>] [--timeout 8] [--concurrency 64]

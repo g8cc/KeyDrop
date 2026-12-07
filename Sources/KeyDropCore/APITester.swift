@@ -205,7 +205,7 @@ public enum APITester {
         req.httpMethod = "GET"
         req.timeoutInterval = timeout
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        let o = NetSync.run(session: session(for: proxy), request: req, timeout: timeout)
+        let o = NetSync.run(session: session(for: proxy), request: req, timeout: timeout, probe: true)
         let status = NetSync.statusCode(o)
         let obj = (try? JSONSerialization.jsonObject(with: o.data ?? Data()) as? [String: Any])
         guard status == 200, let data = obj?["data"] as? [String: Any],
@@ -225,7 +225,7 @@ public enum APITester {
             req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
             // 必须传 request 而不是 url:传 url 会丢掉刚设置的 Authorization 头,
             // 请求以无认证发出 → 401 → 余额查询永远失败
-            let o = NetSync.run(session: s, request: req, timeout: timeout)
+            let o = NetSync.run(session: s, request: req, timeout: timeout, probe: true)
             let obj = try? JSONSerialization.jsonObject(with: o.data ?? Data()) as? [String: Any]
             return NetSync.statusCode(o) == 200 ? (obj?["total_usage"] as? Double ?? obj?["hard_limit_usd"] as? Double) : nil
         }
@@ -235,7 +235,7 @@ public enum APITester {
         req.httpMethod = "GET"
         req.timeoutInterval = timeout
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        let o = NetSync.run(session: s, request: req, timeout: timeout)
+        let o = NetSync.run(session: s, request: req, timeout: timeout, probe: true)
         let hardLimit = (try? JSONSerialization.jsonObject(with: o.data ?? Data()) as? [String: Any])?["hard_limit_usd"] as? Double
         guard NetSync.statusCode(o) == 200, let limit = hardLimit else { return nil }
         guard let usage = fetch("/dashboard/billing/usage") else { return nil }
@@ -524,7 +524,7 @@ public enum APITester {
             req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
             applyProbeClientHeaders(clientProfile, to: &req)
 
-            let o = NetSync.run(session: s, request: req, timeout: timeout)
+            let o = NetSync.run(session: s, request: req, timeout: timeout, probe: true)
             let status = NetSync.statusCode(o)
             // 不可达(DNS/拒连/离线/TLS)→ 备用候选必同败,不再等满第二个超时
             if status == 0, NetSync.isUnreachable(o) { break }
@@ -761,7 +761,7 @@ public enum APITester {
                 : ["model": model, "max_tokens": 1, "stream": stream, "messages": [["role": "user", "content": "ping"]]]
             req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
             let started = Date()
-            let o = NetSync.run(session: s, request: req, timeout: timeout)
+            let o = NetSync.run(session: s, request: req, timeout: timeout, probe: true)
             let latencyMs = Date().timeIntervalSince(started) * 1000
             let status = NetSync.statusCode(o)
             let body = String(data: o.data ?? Data(), encoding: .utf8) ?? ""
@@ -860,7 +860,7 @@ public enum APITester {
                 "max_tokens": 1,
                 "messages": [["role": "user", "content": "ping"]]
             ])
-            let o = NetSync.run(session: s, request: req, timeout: timeout)
+            let o = NetSync.run(session: s, request: req, timeout: timeout, probe: true)
             let status = NetSync.statusCode(o)
             let body = String(data: o.data ?? Data(), encoding: .utf8) ?? ""
             if status == 0, NetSync.isUnreachable(o) {
@@ -1055,7 +1055,7 @@ public enum APITester {
             "messages": [["role": "user", "content": "ping"]]
         ])
 
-        let o = NetSync.run(session: s, request: req, timeout: timeout)
+        let o = NetSync.run(session: s, request: req, timeout: timeout, probe: true)
         let status = NetSync.statusCode(o)
         let body = String(data: o.data ?? Data(), encoding: .utf8) ?? ""
         let ok = status == 200 && isSuccessfulChatBody(body, style: "anthropic")
@@ -1153,7 +1153,7 @@ public enum APITester {
             "max_output_tokens": 1
         ])
         let s = session(for: proxy)
-        let o = NetSync.run(session: s, request: req, timeout: timeout)
+        let o = NetSync.run(session: s, request: req, timeout: timeout, probe: true)
         if o.error != nil && NetSync.statusCode(o) == 0 { return true }
         let status = NetSync.statusCode(o)
         if status == 0 { return true }

@@ -39,6 +39,7 @@ public struct CredentialProbePoint: Codable, Equatable {
 public struct HistoryEntry: Codable {
     private enum CodingKeys: String, CodingKey {
         case id, ts, raw, format, name, url, model, models, key, keyMasked, targets
+        case probeEnabled, probePolicyUpdatedAt
         case ccProviderID, ccRenamedFrom, ccRenamedTo, cpaConfigPath, grokConfigPath, status, note
         case health, healthDetail, healthAt
         case ccMissing
@@ -72,6 +73,11 @@ public struct HistoryEntry: Codable {
     public var poolProbeLog: [String: [String: ProbePoint]]? = nil
     /// 凭据摘要 → 最新请求结果；不依赖模型目录，不保存密钥明文。
     public var credentialProbeLog: [String: CredentialProbePoint]? = nil
+
+    /// nil keeps the legacy default. Disabling applies to every credential in this provider.
+    public var probeEnabled: Bool? = nil
+    public var probePolicyUpdatedAt: TimeInterval? = nil
+    public var isProbeEnabled: Bool { probeEnabled != false }
 
     public var isCredentialPool: Bool { poolKeys != nil || format == "cpa-multikey" }
 
@@ -200,6 +206,7 @@ public struct HistoryEntry: Codable {
     /// 空模型区必须说明原因，不能把未配置误读为目录已验证通过。
     public var modelListStatusLabel: String? {
         guard configuredModels.isEmpty else { return nil }
+        if !isProbeEnabled { return "模型列表：未获取（已禁用探测，请手动填写）" }
         switch health {
         case "dead": return "模型列表：未获取（接口拒绝认证，请更新凭据后重测）"
         case "err": return "模型列表：未获取（最近探测失败，请重测或手动填写）"
@@ -355,6 +362,7 @@ public struct HistoryEntry: Codable {
     }
 
     public var displayHealthDetail: String? {
+        if !isProbeEnabled { return "已禁用此 provider 的自动巡检、可用性重测、模型列表获取与真伪鉴定；可手动维护配置并在客户端使用。历史结果不代表当前可用性。" }
         guard let healthDetail else { return nil }
         guard let key, !key.isEmpty else { return healthDetail }
         return healthDetail.replacingOccurrences(of: key, with: "•••")
@@ -382,10 +390,11 @@ public struct HistoryEntry: Codable {
     public var isDSHOnly: Bool { format == "dsh-only" }
 
     public enum Availability: Equatable {
-        case unverified, reachable, available, proxyAvailable, partial, retry, quota, error, chainError, chainUnverified, syncError, poolPartial, dead, dshOnly, inactive
+        case probeDisabled, unverified, reachable, available, proxyAvailable, partial, retry, quota, error, chainError, chainUnverified, syncError, poolPartial, dead, dshOnly, inactive
 
         public var label: String {
             switch self {
+            case .probeDisabled: return "已禁用探测"
             case .unverified: return "尚无可用性验证"
             case .reachable: return "网关可达，模型尚未验证"
             case .available: return "最近一次探测通过"
@@ -407,6 +416,7 @@ public struct HistoryEntry: Codable {
 
     public var availability: Availability {
         guard status == "active" else { return .inactive }
+        if !isProbeEnabled { return .probeDisabled }
         if isDSHOnly { return .dshOnly }
         if (targetSyncErrors ?? [:]).keys.contains(where: { targets.contains($0) }) { return .syncError }
         if isCredentialPool, credentialKeys.count > 1 {
@@ -531,6 +541,8 @@ public struct HistoryEntry: Codable {
         model = try c.decodeIfPresent(String.self, forKey: .model)
         models = try c.decodeIfPresent([String].self, forKey: .models)
         key = try c.decodeIfPresent(String.self, forKey: .key)
+        probeEnabled = try c.decodeIfPresent(Bool.self, forKey: .probeEnabled)
+        probePolicyUpdatedAt = try c.decodeIfPresent(TimeInterval.self, forKey: .probePolicyUpdatedAt)
         poolKeys = try c.decodeIfPresent([String].self, forKey: .poolKeys)
         legacyProbeInvalidated = try c.decodeIfPresent(Bool.self, forKey: .legacyProbeInvalidated)
         magpieDestinationID = try c.decodeIfPresent(String.self, forKey: .magpieDestinationID)
@@ -577,6 +589,8 @@ public struct HistoryEntry: Codable {
         try c.encodeIfPresent(model, forKey: .model)
         try c.encodeIfPresent(models, forKey: .models)
         try c.encodeIfPresent(key, forKey: .key)
+        try c.encodeIfPresent(probeEnabled, forKey: .probeEnabled)
+        try c.encodeIfPresent(probePolicyUpdatedAt, forKey: .probePolicyUpdatedAt)
         try c.encodeIfPresent(poolKeys, forKey: .poolKeys)
         try c.encodeIfPresent(legacyProbeInvalidated, forKey: .legacyProbeInvalidated)
         try c.encodeIfPresent(magpieDestinationID, forKey: .magpieDestinationID)
@@ -920,6 +934,28 @@ public final class HistoryStore {
         return Array(kept.reversed())
     }
 
+    /// Change only the policy on the latest row, preserving concurrent model/config edits.
+    @discardableResult
+    public func setProbeEnabled(id: String, enabled: Bool) throws -> HistoryEntry {
+        lock.lock()
+        defer { lock.unlock() }
+        return try FileLock.withLock(FileLock.lockPath(for: fileURL.path)) {
+            refreshIfExternalChangeLocked()
+            guard let i = _items.firstIndex(where: { $0.id == id && $0.status == "active" }) else {
+                throw ParseError.io("活跃记录不存在，请刷新列表")
+            }
+            guard _items[i].isProbeEnabled != enabled else { return _items[i] }
+            let previous = _items[i]
+            let now = max(Date().timeIntervalSince1970, (previous.probePolicyUpdatedAt ?? 0).nextUp)
+            _items[i].probeEnabled = enabled
+            _items[i].probePolicyUpdatedAt = now
+            _items[i].updatedAt = now
+            do { try saveLockedNoFlock(dirtyIDs: [id]) }
+            catch { _items[i] = previous; throw error }
+            return _items[i]
+        }
+    }
+
     public func update(_ e: HistoryEntry) throws {
         lock.lock()
         defer { lock.unlock() }
@@ -927,6 +963,8 @@ public final class HistoryStore {
             refreshIfExternalChangeLocked()
             guard let i = _items.firstIndex(where: { $0.id == e.id }) else { return }
             var merged = e
+            merged.probeEnabled = _items[i].probeEnabled
+            merged.probePolicyUpdatedAt = _items[i].probePolicyUpdatedAt
             if _items[i].probeConfigurationID != e.probeConfigurationID { merged.legacyProbeInvalidated = true }
             else if _items[i].legacyProbeInvalidated == true { merged.legacyProbeInvalidated = true }
             merged.updatedAt = Date().timeIntervalSince1970
@@ -972,6 +1010,7 @@ public final class HistoryStore {
                 conflict = conflict || result.conflict
             }
             merge(\.raw); merge(\.format); merge(\.name); merge(\.url); merge(\.model); merge(\.models)
+            merge(\.probeEnabled); merge(\.probePolicyUpdatedAt)
             merge(\.key); merge(\.poolKeys); merge(\.keyMasked); merge(\.targets)
             merge(\.ccProviderID); merge(\.ccRenamedFrom); merge(\.ccRenamedTo)
             merge(\.cpaConfigPath); merge(\.grokConfigPath); merge(\.status); merge(\.note)
@@ -1073,6 +1112,7 @@ public final class HistoryStore {
     private static func sameProbeConfiguration(_ current: HistoryEntry, _ tested: HistoryEntry,
                                                allowingDSHOnly: Bool = false) -> Bool {
         current.status == "active" && (allowingDSHOnly || !current.isDSHOnly) &&
+            current.isProbeEnabled == tested.isProbeEnabled && current.probePolicyUpdatedAt == tested.probePolicyUpdatedAt &&
             current.format == tested.format && current.url == tested.url && current.key == tested.key &&
             current.credentialKeys == tested.credentialKeys &&
             current.model == tested.model && current.models == tested.models &&
@@ -1278,7 +1318,8 @@ public final class HistoryStore {
         defer { lock.unlock() }
         try FileLock.withLock(FileLock.lockPath(for: fileURL.path)) {
             refreshIfExternalChangeLocked()
-            guard let i = _items.firstIndex(where: { $0.id == id }) else { return }
+            guard let i = _items.firstIndex(where: { $0.id == id }), _items[i].isProbeEnabled else { return }
+            guard at >= (_items[i].probePolicyUpdatedAt ?? -.infinity) else { return }
             let previous = _items[i]
             var log = (_items[i].probeLog ?? []) + [ProbePoint(t: at, ms: ms, ok: ok, cpa: cpa)]
             if log.count > 30 { log = Array(log.suffix(30)) }
@@ -1296,15 +1337,17 @@ public final class HistoryStore {
         defer { lock.unlock() }
         try FileLock.withLock(FileLock.lockPath(for: fileURL.path)) {
             refreshIfExternalChangeLocked()
-            guard let i = _items.firstIndex(where: { $0.id == id }) else { return }
+            guard let i = _items.firstIndex(where: { $0.id == id }), _items[i].isProbeEnabled else { return }
             let previous = _items[i]
             var merged = _items[i].modelProbeLog ?? [:]
             for (m, var pt) in points {
+                guard pt.t >= (_items[i].probePolicyUpdatedAt ?? -.infinity) else { continue }
                 if pt.configurationID == nil { pt.configurationID = _items[i].probeConfigurationID }
                 var arr = (merged[m] ?? []) + [pt]
                 if arr.count > 30 { arr = Array(arr.suffix(30)) }
                 merged[m] = arr
             }
+            guard merged != (_items[i].modelProbeLog ?? [:]) else { return }
             _items[i].modelProbeLog = merged
             _items[i].updatedAt = Date().timeIntervalSince1970
             do { try saveLockedNoFlock(dirtyIDs: [id]) }
@@ -1320,6 +1363,9 @@ public final class HistoryStore {
         let previous = _items
         for var e in entries {
             if let i = _items.firstIndex(where: { $0.id == e.id }) {
+                // Bulk/feed writers may strengthen protection, but only the explicit setter can lift it.
+                e.probeEnabled = _items[i].isProbeEnabled && e.isProbeEnabled
+                e.probePolicyUpdatedAt = [_items[i].probePolicyUpdatedAt, e.probePolicyUpdatedAt].compactMap { $0 }.max()
                 if _items[i].probeConfigurationID != e.probeConfigurationID || _items[i].legacyProbeInvalidated == true {
                     e.legacyProbeInvalidated = true
                 }

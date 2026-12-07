@@ -13,11 +13,12 @@ enum NetSync {
         let data: Data?
         let response: URLResponse?
         let error: Error?
+        var probeBlocked = false
         /// 是否为等待超时后的强制取消(cancelled 或无响应都归入)
         var timedOut: Bool { error is URLError && (error as? URLError)?.code == .cancelled }
     }
 
-    static func run(session: URLSession, request: URLRequest, timeout: TimeInterval) -> Outcome {
+    static func run(session: URLSession, request: URLRequest, timeout: TimeInterval, probe: Bool = false) -> Outcome {
         let operation = ImportOperation.current
         let cancelled = Outcome(data: nil, response: nil, error: URLError(.cancelled))
         if operation?.isCancelled == true { return cancelled }
@@ -42,12 +43,27 @@ enum NetSync {
             return cancelled
         }
         defer { if let registration { operation?.unregister(registration) } }
+        let ticket = probe ? ProviderProbePolicy.register(request: request) {
+            task.cancel()
+            sem.signal()
+        } : nil
+        if probe, ticket == nil {
+            task.cancel()
+            var blocked = cancelled
+            blocked.probeBlocked = true
+            return blocked
+        }
         task.resume()
         if sem.wait(timeout: .now() + timeout) == .timedOut {
             // cancel 后 URLSession 保证 completion 仍会被调用一次(带 cancelled error),
             // 这里同步等它到达,彻底关闭「回调悬空晚写」的窗口
             task.cancel()
             _ = sem.wait(timeout: .now() + 5)
+        }
+        if let ticket, ProviderProbePolicy.finish(ticket) {
+            var blocked = cancelled
+            blocked.probeBlocked = true
+            return blocked
         }
         if operation?.isCancelled == true { return cancelled }
         lock.lock(); defer { lock.unlock() }
@@ -67,6 +83,7 @@ enum NetSync {
     /// 离线扫描单 key 曾最坏串行 13 个请求 ≈ 220s;短路后一个请求 ≈ 12s。
     /// timedOut 有意排除:读超时可能是单端点挂死,另一路径仍可能可用
     static func isUnreachable(_ o: Outcome) -> Bool {
+        if o.probeBlocked { return true }
         guard let e = o.error as? URLError else { return false }
         switch e.code {
         case .cancelled: return ImportOperation.current?.isCancelled == true

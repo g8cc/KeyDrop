@@ -148,6 +148,26 @@ Task { @MainActor in
     let hiddenFailure = failureFixture("hidden-failure", health: "dead")
     let recovered = failureFixture("recovered-entry", health: "ok")
     for entry in [selectedFailure, hiddenFailure, recovered] { try! Core.shared.history.append(entry) }
+    var protectedProvider = cpaEntry
+    protectedProvider.id = "ui-probe-policy-fixture"
+    protectedProvider.probeEnabled = true
+    protectedProvider.targets = []
+    try! Core.shared.history.append(protectedProvider)
+    let protectedState = AppState()
+    protectedState.isBusy = true  // The switch must remain usable during an in-flight probe.
+    protectedState.setProbeEnabled(protectedProvider.id, enabled: false)
+    let disabledPolicy = await waitUntil { Core.shared.history.find(idPrefix: protectedProvider.id)?.isProbeEnabled == false && protectedState.historyVersion > 0 }
+    check(disabledPolicy && protectedState.historyVersion > 0, "UI 在探测繁忙时仍可禁用 provider 并刷新列表")
+    let disabledProvider = Core.shared.history.find(idPrefix: protectedProvider.id)!
+    check(HistorySections([disabledProvider]).probeDisabled.count == 1, "禁用 provider 有独立分组")
+    check(MonitorPresentation.cpaBadgeLabel(disabledProvider) == nil, "禁用 provider 不显示历史 CPA 成功徽章")
+    check(VerifyPresentation.tooltip(entry: disabledProvider, latest: nil).contains("禁用探测"), "鉴定按钮说明禁用原因")
+    check(CLI.helpText.contains("--no-probe") && CLI.helpText.contains("probe-off"), "CLI 帮助包含 provider 探测开关")
+    check(CLI.run(["probe-on", protectedProvider.id]) == 0 && Core.shared.history.find(idPrefix: protectedProvider.id)?.isProbeEnabled == true,
+          "CLI 可重新允许单个 provider 探测")
+    check(CLI.run(["probe-off", protectedProvider.id]) == 0 && Core.shared.history.find(idPrefix: protectedProvider.id)?.isProbeEnabled == false,
+          "CLI 可独立禁用单个 provider 探测")
+
     let deletionState = AppState()
     deletionState.clearFailed(ids: [selectedFailure.id, recovered.id])
     let deletionFinished = await waitUntil { !deletionState.isBusy }

@@ -110,6 +110,30 @@ public final class Core {
     public let history = HistoryStore.shared
     public let prefs = Prefs.shared
 
+    @discardableResult
+    public func setProbeEnabled(entryIDPrefix: String, enabled: Bool) throws -> HistoryEntry {
+        guard let entry = history.find(idPrefix: entryIDPrefix) else {
+            throw ParseError.io("历史记录中找不到: \(entryIDPrefix)")
+        }
+        let updated = try history.setProbeEnabled(id: entry.id, enabled: enabled)
+        if !enabled { ProviderProbePolicy.cancelRequests(for: updated) }
+        return updated
+    }
+
+    private func currentProbeAllowed(_ entry: HistoryEntry) -> Bool {
+        guard entry.isProbeEnabled, let latest = history.find(idPrefix: entry.id) else { return false }
+        return latest.status == "active" && latest.isProbeEnabled && latest.probePolicyUpdatedAt == entry.probePolicyUpdatedAt
+    }
+
+    private func withProviderPolicy<T>(_ prefix: String, requireProbing: Bool = false,
+                                       _ body: () throws -> T) throws -> T {
+        guard let entry = history.find(idPrefix: prefix) ?? history.findActiveByRaw(prefix) else {
+            throw ParseError.io("历史记录中找不到: \(prefix)")
+        }
+        if requireProbing, !entry.isProbeEnabled { throw ParseError.io(ProviderProbePolicy.disabledMessage) }
+        return try ProviderProbePolicy.$currentEntry.withValue(entry, operation: body)
+    }
+
     public func add(
         raw: String,
         ccOverride: Bool? = nil,
@@ -123,6 +147,7 @@ public final class Core {
         appTypeForced: Bool = false,
         proxy: String? = nil,
         operation: ImportOperation? = nil,
+        allowProbes: Bool = true,
         pickModels: (([String]) -> [String])? = nil
     ) throws -> AddOutcome {
         var stage = "parse"
@@ -143,12 +168,14 @@ public final class Core {
         do {
             let outcome = try ImportOperation.$current.withValue(operation) {
                 try operation?.advance(to: .parsing)
-                return try addImpl(raw: raw, ccOverride: ccOverride, grokOverride: grokOverride,
+                return try ProviderProbePolicy.$permitsRequests.withValue(allowProbes) {
+                    try addImpl(raw: raw, ccOverride: ccOverride, grokOverride: grokOverride,
                                    cpaOverride: cpaOverride, dshOverride: dshOverride,
                                    magpieOverride: magpieOverride,
                                    models: models, force: force, appType: appType,
                                    appTypeForced: appTypeForced, proxy: proxy,
                                    pickModels: choose, stage: &stage)
+                }
             }
             for line in outcome.lines where line.contains("✗") || line.contains("失败") {
                 ImportFailureLog.record(ParseError.io(line), stage: ImportFailureLog.stage(forLine: line))
@@ -400,6 +427,8 @@ public final class Core {
             }
         }
 
+        let allowProbes = ProviderProbePolicy.permitsRequests && (dup?.isProbeEnabled ?? true)
+        return try ProviderProbePolicy.$permitsRequests.withValue(allowProbes) {
         if allKeys.count > 1 {
             stage = "multikey_cpa"
             let useCPA = cpaOverride ?? prefs.useCPA
@@ -409,7 +438,7 @@ public final class Core {
             guard let cfg = prefs.resolvedCPAConfig() else {
                 throw ParseError.io("检测到多 key,需要写入 CPA 但未找到 config.yaml")
             }
-            try operation?.advance(to: .verifying)
+            if allowProbes { try operation?.advance(to: .verifying) }
             // 多 key 粘贴此前直接落「探测全量」(真实反馈:midjok.lol 1 URL + 2 key
             // 导入 26 个模型,含 audio/realtime/codex-auto-review,用户没得选)。
             // 显式 --model 优先,否则走与单 key 同一套勾选弹窗
@@ -420,7 +449,9 @@ public final class Core {
                 ? { _ in explicitModels }
                 : pickModels
             let (msg, probedModels, acceptedKeys) = try CPAWriter(configPath: cfg)
-                .addMulti(baseURL: url, keys: allKeys, proxy: proxyURL, pickModels: chooser)
+                .addMulti(baseURL: url, keys: allKeys, proxy: proxyURL,
+                          fallbackModels: allowProbes ? nil : (models ?? parsed.models ?? parsed.model.map { [$0] }),
+                          allowProbes: allowProbes, pickModels: chooser)
             prefs.cpaConfigPath = cfg
             var multiLines = [msg]
             // 常驻模型来源 = 条目最终 models(已有精选时即精选列表);
@@ -445,6 +476,8 @@ public final class Core {
                 status: "active"
             )
             entry.poolKeys = acceptedKeys
+            entry.probeEnabled = allowProbes
+            if !allowProbes { multiLines.append("已禁用此 provider 的探测，凭据与模型未经验证") }
             do {
                 if let existing = try history.appendDedupByKey(entry) {
                     throw ParseError.duplicate(id: existing.id, message: "探测期间另一进程已认领池内凭据，请移除重复凭据后重试")
@@ -471,7 +504,7 @@ public final class Core {
 
         var name = parsed.name?.isEmpty == false ? parsed.name! : cc.defaultName(for: url)
         stage = "verify"
-        if !force { try operation?.advance(to: .verifying) }
+        if !force && allowProbes { try operation?.advance(to: .verifying) }
         parsed.name = name
 
         let requestedModels = (models ?? parsed.models ?? parsed.model.map { [$0] } ?? [])
@@ -497,7 +530,7 @@ public final class Core {
         // A normalized root loses /responses or /messages. Retain the selected input's
         // protocol; only reuse prior evidence when the provider address is unchanged.
         let inputStyle = parsed.apiStyle ?? (dup?.url == url ? dup?.apiStyle : nil)
-        if !force {
+        if !force && allowProbes {
             // 必须带上解析出的模型做优先探测。真实事故(vyceai, 2026-09-23):粘贴块里
             // 带了模型 deepseek-v4.1,但这里没传 preferredModel,探测按站点目录轮换,
             // 第二个就撞上该站对部分模型按 key 限权(qwen3.8-flash 403),整次导入被误判
@@ -768,11 +801,14 @@ public final class Core {
             healthAt: addHealth == nil ? nil : Date().timeIntervalSince1970
         )
 
+        entry.probeEnabled = allowProbes
+        entry.probePolicyUpdatedAt = dup?.probePolicyUpdatedAt
         entry.apiStyle = verifiedStyle ?? (probedTest?.ok == true ? probedTest?.style : inputStyle)
         entry.magpieDestinationID = dup?.magpieDestinationID
         entry.targetSyncErrors = dup?.targetSyncErrors
         entry.legacyProbeInvalidated = dup?.legacyProbeInvalidated
         var lines: [String] = []
+        if !allowProbes { lines.append("已禁用此 provider 的探测，凭据与模型未经验证") }
         lines.append("解析: \(parsed.format) → key=\(parsed.keyMasked)" + (parsed.model.map { " model=\($0)" } ?? ""))
         if selectedModels.count > 1 {
             let shown = selectedModels.prefix(3).joined(separator: ", ")
@@ -1117,6 +1153,7 @@ public final class Core {
         }
 
         return AddOutcome(entry: entry, lines: lines, ok: anyOK)
+        }
     }
 
     /// CPA 写入成功后的常驻入口同步:把 CPA 固定端点(http://host:port + CPA 客户端 key)
@@ -1361,7 +1398,7 @@ public final class Core {
         // extractKey 一次解析随目标携带:过滤与并发块各调一次曾是双倍开销,
         // 且 extractKey 对 raw 是路径/zip 的条目会重新读盘
         var targets: [(entry: HistoryEntry, key: String)] = []
-        for e in history.snapshot() where e.status == "active" && e.url != nil && !e.isDSHOnly {
+        for e in history.snapshot() where e.status == "active" && e.isProbeEnabled && e.url != nil && !e.isDSHOnly {
             guard let k = extractKey(e), !k.isEmpty else { continue }
             if let at = e.healthAt, now - at < staleAfter { continue }
             targets.append((e, k))
@@ -1386,72 +1423,77 @@ public final class Core {
             group.enter()
             queue.async {
                 defer { sem.signal(); group.leave() }
-                let px = self.proxyForHealth()
-                // 监控只测用户勾选的模型(激活模型置顶):站点目录里没勾的模型与本次
-                // 监控无关,拿去轮换只会把我自己的模型挤到十几轮之后才补一格。
-                // 发现新可用模型是「行内 ↻ 刷新」的活,不是巡检的活
-                let probePool = e.configuredModels
-                let test = APITester.test(url: entryURL, key: entryKey, timeout: 10,
-                                          proxy: px, preferredModel: e.model,
-                                          modelProbeTimes: e.modelProbeLog?.compactMapValues { $0.last?.t },
-                                          importedModels: e.models,
-                                          probePool: probePool.isEmpty ? nil : probePool,
-                                          knownNeedsProxy: e.health == "proxy-ok", styleHint: e.apiStyle)
-                if test.skippedForCooldown {
-                    var updated = e
-                    self.updatePoolProbe(for: &updated, primary: test, at: now, proxy: px)
-                    outLock.lock()
-                    poolOnlyEntries.append(updated)
-                    outLock.unlock()
-                    return
-                }
-                self.noteProxyWorked(needsProxy: test.needsProxy, used: px)
-                let (h, d) = Self.healthFor(test)
-                var updated = e
-                if test.ok { updated.apiStyle = test.style }
-                // 失败防抖分级(决策纯函数见 healthDebounce,供测试)
-                let decision = Self.healthDebounce(test: test, previousHealth: e.health,
-                                                   previousStreak: e.failStreak ?? 0,
-                                                   health: h, detail: d)
-                updated.failStreak = decision.streak
-                updated.health = decision.health ?? updated.health
-                updated.healthDetail = decision.detail
-                updated.healthAt = now
-                updated.latencyMs = test.ok ? test.latencyMs : e.latencyMs
-                // 部分可用时也记录已确认失败的模型,防止旧绿格一直保留。
-                let modelPoints = updated.scopedProbePoints(test.modelProbePoints(at: now))
-                // 增量语义:每个模型包一层单点数组,mergeHealth 负责追加进完整轨迹并截 30
-                // (与 probeLog 的 merge 模式一致,避免快照覆盖监控历史)
-                if modelPoints.isEmpty {
-                    updated.modelProbeLog = nil
-                } else {
-                    updated.modelProbeLog = modelPoints.mapValues { [$0] }
-                }
-                // CPA 链路监控:用户真实请求走 CPA(8317 轮询上游池),健康测试却直连上游
-                // —— 上游 OK ≠ CPA 链路 OK(容器网络/路由/代理都可能断)。对带 cpa 目标的
-                // 条目,用实际激活模型经 CPA 探测一次;失败在详情标注,不直接降级
-                // (链路问题多为配置性,直连可用说明 key 本身没死)
-                // 修复:生图/嵌入等 non-chat 模型跳过 CPA chat 探测 —— CPA 会以
-                // "model only supported on /v1/images/generations" 拒绝,曾把
-                // gpt-image-2 条目误标为链路异常(真实事故)。跳过 = 视为未测,
-                // 不显示 CPA 徽章,不误报
-                self.updatePoolProbe(for: &updated, primary: test, at: now, proxy: px)
-                let cpaResults = self.updateCPAProbe(for: &updated, test: test, at: now)
-                for (model, passed) in cpaResults {
-                    // CPA 结果只附到该模型本轮实际请求的增量点上。
-                    if var points = updated.modelProbeLog?[model], !points.isEmpty {
-                        points[points.count - 1].cpa = passed
-                        updated.modelProbeLog?[model] = points
+                ProviderProbePolicy.$currentEntry.withValue(e) {
+                    guard self.currentProbeAllowed(e) else { return }
+                    let px = self.proxyForHealth()
+                    // 监控只测用户勾选的模型(激活模型置顶):站点目录里没勾的模型与本次
+                    // 监控无关,拿去轮换只会把我自己的模型挤到十几轮之后才补一格。
+                    // 发现新可用模型是「行内 ↻ 刷新」的活,不是巡检的活
+                    let probePool = e.configuredModels
+                    let test = APITester.test(url: entryURL, key: entryKey, timeout: 10,
+                                              proxy: px, preferredModel: e.model,
+                                              modelProbeTimes: e.modelProbeLog?.compactMapValues { $0.last?.t },
+                                              importedModels: e.models,
+                                              probePool: probePool.isEmpty ? nil : probePool,
+                                              knownNeedsProxy: e.health == "proxy-ok", styleHint: e.apiStyle)
+                    guard self.currentProbeAllowed(e) else { return }
+                    if test.skippedForCooldown {
+                        var updated = e
+                        self.updatePoolProbe(for: &updated, primary: test, at: now, proxy: px)
+                        outLock.lock()
+                        poolOnlyEntries.append(updated)
+                        outLock.unlock()
+                        return
                     }
+                    self.noteProxyWorked(needsProxy: test.needsProxy, used: px)
+                    let (h, d) = Self.healthFor(test)
+                    var updated = e
+                    if test.ok { updated.apiStyle = test.style }
+                    // 失败防抖分级(决策纯函数见 healthDebounce,供测试)
+                    let decision = Self.healthDebounce(test: test, previousHealth: e.health,
+                                                       previousStreak: e.failStreak ?? 0,
+                                                       health: h, detail: d)
+                    updated.failStreak = decision.streak
+                    updated.health = decision.health ?? updated.health
+                    updated.healthDetail = decision.detail
+                    updated.healthAt = now
+                    updated.latencyMs = test.ok ? test.latencyMs : e.latencyMs
+                    // 部分可用时也记录已确认失败的模型,防止旧绿格一直保留。
+                    let modelPoints = updated.scopedProbePoints(test.modelProbePoints(at: now))
+                    // 增量语义:每个模型包一层单点数组,mergeHealth 负责追加进完整轨迹并截 30
+                    // (与 probeLog 的 merge 模式一致,避免快照覆盖监控历史)
+                    if modelPoints.isEmpty {
+                        updated.modelProbeLog = nil
+                    } else {
+                        updated.modelProbeLog = modelPoints.mapValues { [$0] }
+                    }
+                    // CPA 链路监控:用户真实请求走 CPA(8317 轮询上游池),健康测试却直连上游
+                    // —— 上游 OK ≠ CPA 链路 OK(容器网络/路由/代理都可能断)。对带 cpa 目标的
+                    // 条目,用实际激活模型经 CPA 探测一次;失败在详情标注,不直接降级
+                    // (链路问题多为配置性,直连可用说明 key 本身没死)
+                    // 修复:生图/嵌入等 non-chat 模型跳过 CPA chat 探测 —— CPA 会以
+                    // "model only supported on /v1/images/generations" 拒绝,曾把
+                    // gpt-image-2 条目误标为链路异常(真实事故)。跳过 = 视为未测,
+                    // 不显示 CPA 徽章,不误报
+                    self.updatePoolProbe(for: &updated, primary: test, at: now, proxy: px)
+                    let cpaResults = self.updateCPAProbe(for: &updated, test: test, at: now)
+                    for (model, passed) in cpaResults {
+                        // CPA 结果只附到该模型本轮实际请求的增量点上。
+                        if var points = updated.modelProbeLog?[model], !points.isEmpty {
+                            points[points.count - 1].cpa = passed
+                            updated.modelProbeLog?[model] = points
+                        }
+                    }
+                    guard self.currentProbeAllowed(e) else { return }
+                    // 只收集不落盘;结束后 mergeHealth 一次性按字段合并保存(见 scanHealth 尾部)
+                    // 每条各 save 一次会把整份历史反复序列化写盘(O(N²) IO 放大)
+                    outLock.lock()
+                    updatedEntries.append(updated)
+                    if updated.health != "ok" || (updated.viaCPAOk == false) {
+                        out.append("\(e.id.prefix(8)) \(updated.health == "dead" ? "key 失效" : "异常"): \((updated.healthDetail ?? "").prefix(80))")
+                    }
+                    outLock.unlock()
                 }
-                // 只收集不落盘;结束后 mergeHealth 一次性按字段合并保存(见 scanHealth 尾部)
-                // 每条各 save 一次会把整份历史反复序列化写盘(O(N²) IO 放大)
-                outLock.lock()
-                updatedEntries.append(updated)
-                if updated.health != "ok" || (updated.viaCPAOk == false) {
-                    out.append("\(e.id.prefix(8)) \(updated.health == "dead" ? "key 失效" : "异常"): \((updated.healthDetail ?? "").prefix(80))")
-                }
-                outLock.unlock()
             }
         }
         // 不能固定回调到 main queue:无 runloop 的进程(纯 CLI)里 main queue 永不执行,
@@ -1499,51 +1541,54 @@ public final class Core {
         let sem = DispatchSemaphore(value: 4)
         let group = DispatchGroup()
         let queue = DispatchQueue.global(qos: .userInitiated)
-        for e in candidates {
+        for e in candidates where e.isProbeEnabled {
             sem.wait()
             group.enter()
             queue.async {
                 defer { sem.signal(); group.leave() }
                 guard let url = e.url, let key = e.key, !key.isEmpty else { return }
-                let px = self.proxyForHealth()
-                let test = APITester.test(url: url, key: key, timeout: 10, proxy: px,
-                                          preferredModel: e.model, importedModels: e.models,
-                                          probePool: e.configuredModels, styleHint: e.apiStyle)
-                guard !test.skippedForCooldown else { return }
-                self.noteProxyWorked(needsProxy: test.needsProxy, used: px)
-                // 再确认目标仍缺失。用户可能在网络探测期间重新导入。
-                let appType = e.targets.first { $0.hasPrefix("ccswitch-") }
-                    .map { String($0.dropFirst("ccswitch-".count)) } ?? "claude"
-                guard let pid = e.ccProviderID, !self.cc.providerExists(id: pid, appType: appType) else { return }
-                let health = Self.healthFor(test)
-                let note: String
-                if test.authFailed {
-                    note = "cc-switch provider 已被删除且 key 失效,KeyDrop 已同步标记"
-                } else if health.health == "ok" || health.health == "proxy-ok" {
-                    note = "cc-switch provider 缺失,key 仍可用,可手动重新导入"
-                } else {
-                    note = "cc-switch provider 缺失(探测失败,key 状态未知);恢复后可手动重新导入"
-                }
-                var probed = e
-                if test.ok { probed.apiStyle = test.style }
-                probed.health = health.health
-                probed.healthDetail = health.detail
-                probed.healthAt = Date().timeIntervalSince1970
-                // 对账也会产生最新模型点，必须与手动/定时探测共用完整链路取证，
-                // 否则随后的新鲜度检查会跳过扫描，CPA 永远缺少本轮结果。
-                let evidence = self.recordProbeResult(test, for: &probed, persist: false)
-                do {
-                    guard try self.history.mergeCCReconciliation(tested: e, probed: probed,
-                                                                  authFailed: test.authFailed, note: note,
-                                                                  point: evidence.keyPoint,
-                                                                  modelPoints: evidence.modelPoints) else { return }
-                    if test.authFailed || e.ccMissing != true {
-                        outLock.lock()
-                        out.append("同步: 「\(e.name ?? String(e.id.prefix(8)))」\(note)")
-                        outLock.unlock()
+                ProviderProbePolicy.$currentEntry.withValue(e) {
+                    guard self.currentProbeAllowed(e) else { return }
+                    let px = self.proxyForHealth()
+                    let test = APITester.test(url: url, key: key, timeout: 10, proxy: px,
+                                              preferredModel: e.model, importedModels: e.models,
+                                              probePool: e.configuredModels, styleHint: e.apiStyle)
+                    guard !test.skippedForCooldown else { return }
+                    self.noteProxyWorked(needsProxy: test.needsProxy, used: px)
+                    // 再确认目标仍缺失。用户可能在网络探测期间重新导入。
+                    let appType = e.targets.first { $0.hasPrefix("ccswitch-") }
+                        .map { String($0.dropFirst("ccswitch-".count)) } ?? "claude"
+                    guard let pid = e.ccProviderID, !self.cc.providerExists(id: pid, appType: appType) else { return }
+                    let health = Self.healthFor(test)
+                    let note: String
+                    if test.authFailed {
+                        note = "cc-switch provider 已被删除且 key 失效,KeyDrop 已同步标记"
+                    } else if health.health == "ok" || health.health == "proxy-ok" {
+                        note = "cc-switch provider 缺失,key 仍可用,可手动重新导入"
+                    } else {
+                        note = "cc-switch provider 缺失(探测失败,key 状态未知);恢复后可手动重新导入"
                     }
-                } catch {
-                    AppLog.error("对账落盘失败: \(error.localizedDescription)")
+                    var probed = e
+                    if test.ok { probed.apiStyle = test.style }
+                    probed.health = health.health
+                    probed.healthDetail = health.detail
+                    probed.healthAt = Date().timeIntervalSince1970
+                    // 对账也会产生最新模型点，必须与手动/定时探测共用完整链路取证，
+                    // 否则随后的新鲜度检查会跳过扫描，CPA 永远缺少本轮结果。
+                    let evidence = self.recordProbeResult(test, for: &probed, persist: false)
+                    do {
+                        guard try self.history.mergeCCReconciliation(tested: e, probed: probed,
+                                                                      authFailed: test.authFailed, note: note,
+                                                                      point: evidence.keyPoint,
+                                                                      modelPoints: evidence.modelPoints) else { return }
+                        if test.authFailed || e.ccMissing != true {
+                            outLock.lock()
+                            out.append("同步: 「\(e.name ?? String(e.id.prefix(8)))」\(note)")
+                            outLock.unlock()
+                        }
+                    } catch {
+                        AppLog.error("对账落盘失败: \(error.localizedDescription)")
+                    }
                 }
             }
         }
@@ -1600,9 +1645,12 @@ public final class Core {
                 status: "active",
                 clashFile: nil
             )
-            entry.health = "ok"
-            entry.healthDetail = "启动自愈: 收养自更新中断的孤儿 provider(导入时已通过可用性测试)"
-            entry.healthAt = Date().timeIntervalSince1970
+            entry.probeEnabled = o.probeEnabled
+            entry.health = o.probeEnabled ? "ok" : nil
+            entry.healthDetail = o.probeEnabled
+                ? "启动自愈: 收养自更新中断的孤儿 provider(导入时已通过可用性测试)"
+                : "启动自愈: 恢复已禁用探测的 provider，未在线验证"
+            entry.healthAt = o.probeEnabled ? Date().timeIntervalSince1970 : nil
             entry.note = "孤儿收养: 更新重启打断了本次导入的记账,已从 provider 行重建条目;如需 CPA/DSH 通道,重新导入一次(幂等)即可补齐"
             do {
                 try history.append(entry)
@@ -2014,7 +2062,8 @@ public final class Core {
                         if e.format == "cpa-multikey", e.key == nil, e.poolKeys == nil {
                             let (_, actualModels, accepted) = try writer.addMulti(
                                 baseURL: newURL, keys: newKeys, proxy: proxyForHealth(),
-                                fallbackModels: incomingModels.isEmpty ? nil : incomingModels)
+                                fallbackModels: incomingModels.isEmpty ? nil : incomingModels,
+                                allowProbes: e.isProbeEnabled && local.isProbeEnabled)
                             newKeys = accepted
                             e.poolKeys = accepted
                             e.keyMasked = "\(accepted.count) 个 key"
@@ -2078,6 +2127,8 @@ public final class Core {
                         e.magpieDestinationID = desired.magpieDestinationID
                     }
                     var merged = e
+                    merged.probeEnabled = local.isProbeEnabled && e.isProbeEnabled
+                    merged.probePolicyUpdatedAt = [local.probePolicyUpdatedAt, e.probePolicyUpdatedAt].compactMap { $0 }.max()
                     if e.models == nil && e.model == nil {
                         merged.models = local.models
                         merged.model = local.model
@@ -2236,7 +2287,7 @@ public final class Core {
                         if e.format == "cpa-multikey", e.key == nil, e.poolKeys == nil {
                             // 旧 raw 包含当时被剔除的凭据，先重新筛选并保存真实 key 池。
                             let result = try writer.addMulti(baseURL: url, keys: keys, proxy: px,
-                                                             fallbackModels: models)
+                                                             fallbackModels: models, allowProbes: e.isProbeEnabled)
                             msg = result.0
                             e.poolKeys = result.2
                             e.keyMasked = "\(result.2.count) 个 key"
@@ -2300,47 +2351,51 @@ public final class Core {
     /// - Parameter model: 指定鉴定的模型;nil = 条目里第一个「未鉴定」的模型,
     ///   全都鉴定过则取第一个。结论按模型存入 verifyVerdicts
     public func verifyModelAuthenticity(entryIDPrefix: String, model: String? = nil) throws -> String {
-        guard let entry = history.find(idPrefix: entryIDPrefix)
-            ?? history.findActiveByRaw(entryIDPrefix)
-        else {
-            throw ParseError.io("历史记录中找不到: \(entryIDPrefix)")
-        }
-        guard !entry.isDSHOnly else { throw ParseError.io("DSH 专用条目，请在 DSH 内验证") }
-        guard let url = entry.url, !url.isEmpty, let key = entry.key, !key.isEmpty else {
-            throw ParseError.io("该记录缺少 URL 或 key,无法鉴定")
-        }
-        let models = (entry.models ?? (entry.model.map { [$0] } ?? []))
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard !models.isEmpty else {
-            throw ParseError.io("该记录没有模型,无法鉴定")
-        }
-        let target = (model?.trimmingCharacters(in: .whitespacesAndNewlines))
-            .flatMap { m in models.first { $0 == m } }   // 必须是条目已知模型
-            ?? models.first { entry.verifyVerdicts?[$0] == nil }
-            ?? models.first!
-        let report = AuthenticityProbe.run(base: url, key: key, model: target,
-                                           proxy: proxyForHealth(), timeout: 40)
-        var out = ["真伪鉴定: 声称模型 \(target)"]
-        out.append(contentsOf: report.lines)
-        if report.claimedTier == 3, report.verdict != "旗舰级" {
+        let result = try probeAuthenticity(entryIDPrefix: entryIDPrefix, model: model)
+        var out = ["真伪鉴定: 声称模型 \(result.model)"] + result.report.lines
+        if result.report.claimedTier == 3, result.report.verdict != "旗舰级" {
             out.append("⚠ 实测能力低于旗舰级声称——高概率模型替换/降级(网关间歇性失败也可能,建议隔天复测)")
-        }
-        // 每模型结论持久化:多模型条目逐个鉴定后各自可见
-        if var e2 = history.find(idPrefix: entryIDPrefix)
-            ?? history.findActiveByRaw(entryIDPrefix) {
-            var v = e2.verifyVerdicts ?? [:]
-            v[target] = report.verdict
-            e2.verifyVerdicts = v
-            e2.verifyVerdict = report.verdict
-            try? history.update(e2)
         }
         return out.joined(separator: "\n")
     }
 
-    // MARK: - WebDAV 同步(Phase 2 简化版:显式推送/拉取加密账本快照,无自建后端)
+    public func previewAuthenticity(entryIDPrefix: String, key: String, model: String) throws -> AuthenticityProbe.Report {
+        try withProviderPolicy(entryIDPrefix, requireProbing: true) {
+            guard let entry = history.find(idPrefix: entryIDPrefix), let url = entry.url else {
+                throw ParseError.io("该记录缺少 URL，无法鉴定")
+            }
+            let report = AuthenticityProbe.run(base: url, key: key, model: model, proxy: nil, timeout: 40)
+            guard currentProbeAllowed(entry) else { throw ParseError.io("探测权限已变化，已丢弃鉴定结果") }
+            return report
+        }
+    }
 
-    /// 推送加密快照时使用远端最近一次确认的版本，避免覆盖另一台设备的更新。
+    public func probeAuthenticity(entryIDPrefix: String, model: String? = nil) throws
+        -> (model: String, report: AuthenticityProbe.Report) {
+        try withProviderPolicy(entryIDPrefix, requireProbing: true) {
+            guard let entry = history.find(idPrefix: entryIDPrefix), !entry.isDSHOnly,
+                  let url = entry.url, let key = extractKey(entry), !key.isEmpty else {
+                throw ParseError.io("该记录缺少 URL/key，或为 DSH 专用条目，无法鉴定")
+            }
+            let models = entry.configuredModels
+            guard let target = model.flatMap({ models.contains($0) ? $0 : nil })
+                ?? models.first(where: { entry.verifyVerdicts?[$0] == nil }) ?? models.first else {
+                throw ParseError.io("该记录没有模型，无法鉴定")
+            }
+            let report = AuthenticityProbe.run(base: url, key: key, model: target,
+                                               proxy: proxyForHealth(), timeout: 40)
+            var updated = entry
+            var verdicts = entry.verifyVerdicts ?? [:]
+            verdicts[target] = report.verdict
+            updated.verifyVerdicts = verdicts
+            updated.verifyVerdict = report.verdict
+            guard try history.updateIfUnchanged(updated, matching: entry) else {
+                throw ParseError.io("探测权限或配置已变化，已丢弃鉴定结果")
+            }
+            return (target, report)
+        }
+    }
+
     public func webdavPush(force: Bool = true) throws -> String {
         let cfg = try WebDAVSync.Config.resolved()
         // 指纹去重必须先行:exportLedger 含 60 万轮 PBKDF2 + 全账本加密,自动推送
@@ -2391,6 +2446,10 @@ public final class Core {
     }
 
     public func testEntry(entryIDPrefix: String) throws -> String {
+        try withProviderPolicy(entryIDPrefix, requireProbing: true) { try testEntryImpl(entryIDPrefix: entryIDPrefix) }
+    }
+
+    private func testEntryImpl(entryIDPrefix: String) throws -> String {
         guard let entry = history.find(idPrefix: entryIDPrefix) else {
             throw ParseError.io("历史记录中找不到: \(entryIDPrefix)")
         }
@@ -2404,6 +2463,7 @@ public final class Core {
         let test = APITester.test(url: url, key: key, proxy: px, preferredModel: entry.model,
                                   importedModels: entry.models, probePool: entry.configuredModels,
                                   styleHint: entry.apiStyle)
+        guard currentProbeAllowed(entry) else { throw ParseError.io("探测已取消：此 provider 已禁用探测或探测权限已变化") }
         if test.skippedForCooldown {
             var updated = entry
             updatePoolProbe(for: &updated, primary: test, at: Date().timeIntervalSince1970, proxy: px)
@@ -2623,6 +2683,7 @@ public final class Core {
     }
 
     private func updateCPAProbe(for entry: inout HistoryEntry, test: APITestResult, at: TimeInterval) -> [String: Bool] {
+        guard currentProbeAllowed(entry) else { return [:] }
         guard entry.targets.contains("cpa") else {
             entry.viaCPAOk = nil
             entry.viaCPAAt = nil
@@ -2644,6 +2705,7 @@ public final class Core {
         let base = cpa.baseURL.hasSuffix("/v1") ? cpa.baseURL : cpa.baseURL + "/v1"
         var results: [String: Bool] = [:]
         for model in models {
+            guard currentProbeAllowed(entry) else { return [:] }
             let via = APITester.testModelChat(base: base, key: cpa.clientKey, model: model, timeout: 15)
             results[model] = via.ok
             if !via.ok {
@@ -2657,6 +2719,7 @@ public final class Core {
 
     /// 每轮除首个凭据外，再测最久未验证的一个成员，限制请求量并逐轮覆盖整池。
     private func updatePoolProbe(for entry: inout HistoryEntry, primary: APITestResult, at: TimeInterval, proxy: String?) {
+        guard currentProbeAllowed(entry) else { return }
         let keys = entry.credentialKeys
         guard entry.isCredentialPool, keys.count > 1, let url = entry.url else { return }
         let validIDs = Set(keys.map(HistoryEntry.credentialID))
@@ -2687,6 +2750,7 @@ public final class Core {
         // 冷却成员没有产生新证据，不能更新采样时间；继续寻找可测成员，
         // 否则它会始终排在队首，饿死后面的有效凭据。
         for key in keys.dropFirst().sorted(by: { lastTime($0) < lastTime($1) }) {
+            guard currentProbeAllowed(entry) else { return }
             let points = log[HistoryEntry.credentialID(key)] ?? [:]
             let result = APITester.test(url: url, key: key, timeout: 10, proxy: proxy,
                                        preferredModel: entry.model,
@@ -2703,6 +2767,7 @@ public final class Core {
     /// 所有手动重测分支共享监控落盘,包括失败和改选后的第二次探测。
     private func recordProbeResult(_ test: APITestResult, for entry: inout HistoryEntry, persist: Bool = true)
         -> (keyPoint: ProbePoint?, modelPoints: [String: ProbePoint]) {
+        guard currentProbeAllowed(entry) else { return (nil, [:]) }
         let now = test.skippedForCooldown ? Date().timeIntervalSince1970 : (entry.healthAt ?? Date().timeIntervalSince1970)
         updatePoolProbe(for: &entry, primary: test, at: now, proxy: proxyForHealth())
         guard !test.skippedForCooldown else { return (nil, [:]) }
@@ -2795,7 +2860,14 @@ public final class Core {
         }
     }
 
-    public func refreshModels(
+    public func refreshModels(entryIDPrefix: String, proxy: String? = nil,
+                              pickModels: (([String]) -> [String])? = nil) throws -> String {
+        try withProviderPolicy(entryIDPrefix, requireProbing: true) {
+            try refreshModelsImpl(entryIDPrefix: entryIDPrefix, proxy: proxy, pickModels: pickModels)
+        }
+    }
+
+    private func refreshModelsImpl(
         entryIDPrefix: String,
         proxy: String? = nil,
         pickModels: (([String]) -> [String])? = nil
@@ -2814,6 +2886,7 @@ public final class Core {
         let test = APITester.test(url: url, key: key, proxy: effProxy,
                                   preferredModel: entry.model, importedModels: entry.models,
                                   probePool: entry.configuredModels, styleHint: entry.apiStyle)
+        guard currentProbeAllowed(entry) else { throw ParseError.io("探测已取消：此 provider 已禁用探测或探测权限已变化") }
         if test.ok { entry.apiStyle = test.style }
         if test.skippedForCooldown {
             updatePoolProbe(for: &entry, primary: test, at: Date().timeIntervalSince1970, proxy: effProxy)
@@ -3218,6 +3291,10 @@ public final class Core {
     /// (test.models 是 /models 的原始 ID 列表,未经 looksLikeModel 去噪,
     ///  否则点分新命名在弹窗里根本看不到)
     public func probeModels(entryIDPrefix: String) throws -> [String] {
+        try withProviderPolicy(entryIDPrefix, requireProbing: true) { try probeModelsImpl(entryIDPrefix: entryIDPrefix) }
+    }
+
+    private func probeModelsImpl(entryIDPrefix: String) throws -> [String] {
         guard let entry = history.find(idPrefix: entryIDPrefix) else {
             throw ParseError.io("历史记录中找不到: \(entryIDPrefix)")
         }
@@ -3227,12 +3304,20 @@ public final class Core {
         }
         let test = APITester.test(url: url, key: key, proxy: proxyForHealth(),
                                   preferredModel: entry.model, importedModels: entry.models, styleHint: entry.apiStyle)
+        guard currentProbeAllowed(entry) else { throw ParseError.io("探测已取消：此 provider 已禁用探测或探测权限已变化") }
         guard test.ok else { throw ParseError.io("探测失败: \(test.detail)") }
         return test.models
     }
 
     /// 编辑条目:改模型列表/名称,重新验证模型并同步所有目标(cc-switch/dsh)
-    public func editEntry(
+    public func editEntry(entryIDPrefix: String, models: [String]? = nil, name: String? = nil,
+                          key: String? = nil, note: String? = nil, verify: Bool = true) throws -> String {
+        try withProviderPolicy(entryIDPrefix) {
+            try editEntryImpl(entryIDPrefix: entryIDPrefix, models: models, name: name, key: key, note: note, verify: verify)
+        }
+    }
+
+    private func editEntryImpl(
         entryIDPrefix: String,
         models: [String]? = nil,
         name: String? = nil,
@@ -3265,9 +3350,8 @@ public final class Core {
         let previousModels = entry.configuredModels
         var newModels = previousModels
 
-        // key 轮换:站方轮换 key 是高频场景,同 URL 同模型只换凭据。新 key 必须先
-        // 通过完整探测(与导入同口径),失败则整体拒绝 —— 不允许把没验证过的凭据
-        // 写进任何产物。通过后本函数内所有验证与同步一律改用新 key。
+        // Normally rotation requires full verification. An explicit provider opt-out permits
+        // manual rotation without sending verification traffic or manufacturing success evidence.
         var effectiveKey = key
         let previousKey = key
         var keyRotated = false
@@ -3277,13 +3361,15 @@ public final class Core {
                 throw ParseError.duplicate(id: owner.id, message: "新凭据已属于活跃记录，不能通过轮换重复认领")
             }
             let selected = models?.isEmpty == false ? models! : entry.configuredModels
-            let test = APITester.test(url: url, key: newKey, proxy: proxyForHealth(),
-                                      preferredModel: selected.first, probePool: selected, styleHint: entry.apiStyle)
-            guard test.ok else {
-                throw ParseError.io("新 key 验证失败,未做任何修改: \(test.detail)")
+            if entry.isProbeEnabled {
+                let test = APITester.test(url: url, key: newKey, proxy: proxyForHealth(),
+                                          preferredModel: selected.first, probePool: selected, styleHint: entry.apiStyle)
+                guard test.ok else {
+                    throw ParseError.io("新 key 验证失败,未做任何修改: \(test.detail)")
+                }
+                entry.apiStyle = test.style
+                rotationTest = test
             }
-            entry.apiStyle = test.style
-            rotationTest = test
             effectiveKey = newKey
             keyRotated = true
             if entry.isCredentialPool {
@@ -3296,9 +3382,9 @@ public final class Core {
                     ? String(newKey.prefix(6)) + "…" + String(newKey.suffix(4))
                     : String(repeating: "*", count: max(newKey.count, 6))
             }
-            entry.health = "ok"
-            entry.healthDetail = "key 已轮换,新 key 已通过完整探测"
-            entry.healthAt = Date().timeIntervalSince1970
+            entry.health = entry.isProbeEnabled ? "ok" : nil
+            entry.healthDetail = entry.isProbeEnabled ? "key 已轮换,新 key 已通过完整探测" : "已禁用探测，新 key 未验证"
+            entry.healthAt = entry.isProbeEnabled ? Date().timeIntervalSince1970 : nil
             lines.append("✓ key 已轮换: \(entry.keyMasked)")
         }
 
@@ -3314,7 +3400,7 @@ public final class Core {
             // 全灰到下一次扫描;失败也记红格——监控如实记录失败轨迹)
             let verifyProxy = proxyForHealth()
             for m in models {
-                if verify {
+                if verify && entry.isProbeEnabled {
                     // 先直连再代理:验证端点拿到代理就只走代理(无直连回退),本机代理对
                     // 回环/内网网关会返 502,直接传代理会把本可直连的模型全判失败(与 add() 同口径)
                     var check = APITester.testModelChat(base: url, key: effectiveKey, model: m, styleHint: entry.apiStyle)

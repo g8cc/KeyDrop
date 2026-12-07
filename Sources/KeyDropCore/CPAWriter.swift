@@ -411,7 +411,7 @@ public final class CPAWriter {
     /// 返回 (提示消息, 探测到的模型, 实际接受的凭据) —— 与账本保持同源,
     /// UI 才能按真实家族路由「打开应用」(曾因 models 空被误标 claude)
     func addMulti(baseURL: String, keys: [String], proxy: String? = nil,
-                  fallbackModels: [String]? = nil,
+                  fallbackModels: [String]? = nil, allowProbes: Bool = true,
                   pickModels: (([String]) -> [String])? = nil) throws -> (String, [String], [String]) {
         let operation = ImportOperation.current
         var seen = Set<String>()
@@ -432,7 +432,7 @@ public final class CPAWriter {
         let sem = DispatchSemaphore(value: 4)
         let group = DispatchGroup()
         let queue = DispatchQueue.global(qos: .userInitiated)
-        for (i, key) in uniqueKeys.enumerated() {
+        for (i, key) in uniqueKeys.enumerated() where allowProbes {
             sem.wait()
             if operation?.isCancelled == true {
                 sem.signal()

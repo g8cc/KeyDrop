@@ -204,6 +204,9 @@ public enum ImageAPI {
     /// 400/422/200/403(权限类) = 端点在;404/405 = 无生图能力
     public static func probe(baseURL: String, key: String, timeout: TimeInterval = 10, proxy: String? = nil) -> Probe {
         let b = base(baseURL)
+        guard ProviderProbePolicy.isAllowed(base: b, key: key) else {
+            return Probe(supported: false, models: [], detail: ProviderProbePolicy.disabledMessage)
+        }
         guard !key.isEmpty, key.utf8.count <= maxKeyBytes else {
             return Probe(supported: false, models: [], detail: "key 为空或超过 4KB")
         }
@@ -220,7 +223,7 @@ public enum ImageAPI {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
             req.httpBody = Data("{}".utf8)
-            let o = NetSync.run(session: session(timeout: timeout, proxy: proxy), request: req, timeout: timeout + 5)
+            let o = NetSync.run(session: session(timeout: timeout, proxy: proxy), request: req, timeout: timeout + 5, probe: true)
             status = o.error != nil ? -1 : NetSync.statusCode(o)
             body = String(data: o.data ?? Data(), encoding: .utf8) ?? ""
             if ![404, 405].contains(status) { break }
@@ -252,7 +255,7 @@ public enum ImageAPI {
             var req = URLRequest(url: u)
             req.timeoutInterval = timeout
             req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-            let o = NetSync.run(session: session(timeout: timeout, proxy: proxy), request: req, timeout: timeout + 5)
+            let o = NetSync.run(session: session(timeout: timeout, proxy: proxy), request: req, timeout: timeout + 5, probe: true)
             guard let data = o.data,
                   let http = o.response as? HTTPURLResponse, http.statusCode == 200,
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
