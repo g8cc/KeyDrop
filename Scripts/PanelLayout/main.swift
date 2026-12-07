@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Vision
 import KeyDropCore
 
 weak var appDelegateWeak: AppDelegate?
@@ -70,6 +71,31 @@ MainActor.assumeIsolated {
         let bitmap = NSBitmapImageRep(data: image.tiffRepresentation!)!
         try! bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: output + "/" + name + ".png"))
     }
+    func rowIsVisible(_ id: String) -> Bool {
+        guard let index = entries.firstIndex(where: { $0.id == id }),
+              let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return false }
+        // 离屏窗口不提供辅助功能树。识别自身已渲染的截图，确认目标行真的画在可见区域。
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        guard let image = bitmap.cgImage else { return false }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages = ["en-US"]
+        request.usesLanguageCorrection = false
+        do {
+            try VNImageRequestHandler(cgImage: image).perform([request])
+            // OCR 会把数字 0 识别成字母 O；夹具主机名的数字部分没有字母，因此统一比较即可。
+            func normalized(_ value: String) -> String {
+                value.lowercased().replacingOccurrences(of: "0", with: "o")
+            }
+            let expected = normalized("fixture-\(index).invalid")
+            return (request.results ?? []).contains { observation in
+                observation.topCandidates(3).contains { normalized($0.string).contains(expected) }
+            }
+        } catch {
+            print("可见行识别失败: \(error)")
+            return false
+        }
+    }
     for (width, height) in [(600, 520), (800, 720), (1060, 820)] {
         window.setContentSize(NSSize(width: width, height: height)); pump()
         check(abs(host.bounds.width - CGFloat(width)) < 1 && abs(host.bounds.height - CGFloat(height)) < 1,
@@ -82,21 +108,23 @@ MainActor.assumeIsolated {
     capture("panel-empty-search")
     state.revealHistoryEntry(entries[0].id); pump(0.4)
     check(state.historyQuery.isEmpty && state.historyFilter == .all, "定位清除旧搜索和状态筛选")
-    let scrolls = scrollViews(host)
-    if let scroll = scrolls.max(by: { ($0.documentView?.bounds.height ?? 0) < ($1.documentView?.bounds.height ?? 0) }) {
-        check(scroll.contentView.bounds.minY < 10, "新导入记录定位到列表顶部")
-    } else { check(false, "找到 Provider 滚动区域") }
+    check(rowIsVisible(entries[0].id), "新导入的禁用探测 Provider 定位到所属分组且可见")
     capture("panel-import-revealed")
-    // 重复定位旧 Provider，检查 LazyVStack 中尚未显示的非首行。
+    // 定位各分组里的实际行，不能用“滚动位置在顶部”代替目标可见性。
     state.revealHistoryEntry(entries[18].id); pump(0.4)
-    if let scroll = scrollViews(host).max(by: { ($0.documentView?.bounds.height ?? 0) < ($1.documentView?.bounds.height ?? 0) }) {
-        check(scroll.contentView.bounds.minY > 100, "重复导入可定位下方已有记录")
-    }
+    check(rowIsVisible(entries[18].id), "重复导入可定位分组内已有记录")
     capture("panel-existing-revealed")
     state.revealHistoryEntry(entries[0].id); pump(0.4)
-    if let scroll = scrollViews(host).max(by: { ($0.documentView?.bounds.height ?? 0) < ($1.documentView?.bounds.height ?? 0) }) {
-        check(scroll.contentView.bounds.minY < 10, "定位旧记录后再次导入可返回顶部")
-    }
+    check(rowIsVisible(entries[0].id), "定位旧记录后再次导入仍能定位到新记录")
+    state.revealHistoryEntry(entries[3].id); pump(0.4)
+    check(rowIsVisible(entries[3].id), "定位失败记录会自动展开原本折叠的失败分组")
+    capture("panel-failed-revealed")
+    state.revealHistoryEntry(entries[4].id); pump(0.4)
+    check(rowIsVisible(entries[4].id), "定位额度耗尽记录会自动展开所属分组")
+    capture("panel-quota-revealed")
+    state.historyQuery = entries[3].id; pump(0.4)
+    check(rowIsVisible(entries[3].id), "跨组搜索能直接看到失败记录")
+    state.historyQuery = ""
     state.historyFilter = .dead; pump()
     capture("panel-failed-filter")
     window.setContentSize(NSSize(width: 600, height: 520)); pump()

@@ -198,6 +198,26 @@ enum HistoryTests {
             var tied = good; tied.id = "list-a"
             t.equal(HistorySections([good, tied]).all.map(\.id), [tied.id, good.id], "相同导入时间保持稳定顺序")
             t.equal(HistorySections.Filter.all.title, "全部 Provider")
+            let groups = sections.displayGroups()
+            t.equal(groups.map(\.id), [.available, .attention, .probeDisabled, .unverified, .quota, .dead],
+                    "默认恢复独立状态分组，异常记录直接展示")
+            t.expect(groups.first(where: { $0.id == .attention })?.title == nil, "只移除需关注标题，记录仍保留")
+            t.equal(groups.compactMap(\.title), ["已验证可用", "已禁用探测", "待验证", "额度耗尽", "探测失败"],
+                    "可用、待验证、禁用、额度耗尽和失败标题均保留")
+            let displayed = groups.flatMap(\.entries)
+            t.equal(Set(displayed.map(\.id)), Set(expected), "默认分组完整覆盖所有未删除记录")
+            t.equal(displayed.count, expected.count, "跨分组不重复显示")
+            t.equal(groups.first(where: { $0.id == .available })?.entries.map(\.id), [good.id],
+                    "全绿可用组不能混入失败、额度耗尽或未验证记录")
+            t.equal(groups.first(where: { $0.id == .dead })?.entries.map(\.id), [dead.id],
+                    "全红失败记录保留独立组")
+            t.equal(sections.displayGroups(for: .quota).map(\.id), [.quota], "筛选仅保留对应分组")
+            t.expect(sections.displayGroups(for: .attention).first?.title == nil, "异常筛选也不恢复需关注标题")
+            t.equal(HistorySections(records, query: "list-dead").displayGroups().map(\.id), [.dead],
+                    "搜索在各组生效且不生成空组")
+            t.expect(HistorySections([]).displayGroups().isEmpty, "空列表不生成分组标题")
+            let limitedGroups = HistorySections(records, limit: 2).displayGroups().flatMap(\.entries)
+            t.equal(Set(limitedGroups.map(\.id)), Set(expected.prefix(2)), "分组遵守全部列表的总数量限制")
         }
         h.runSuite("History.rejects stale pool probe results") { t in
             let env = try TestEnv("hist-stale-pool-probe")

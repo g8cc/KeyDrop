@@ -1,6 +1,6 @@
 import Foundation
 
-/// 一份历史快照只排序一次；默认列表保持最近导入顺序，状态分区用作可选筛选。
+/// 一份历史快照只排序一次；状态分组与可选筛选共用同一分类口径，组内最近导入在前。
 public struct HistorySections {
     public enum Filter: String, CaseIterable {
         case all, available, attention, unverified, probeDisabled, quota, dead
@@ -15,6 +15,24 @@ public struct HistorySections {
             case .quota: return "额度耗尽"
             case .dead: return "探测失败"
             }
+        }
+    }
+
+    public struct DisplayGroup: Identifiable {
+        public let id: Filter
+        public let entries: [HistoryEntry]
+        // 仅移除「需关注」的分组标题；这些记录仍直接展示，不能悄悄丢弃或冒充全部可用。
+        public var title: String? { id == .attention ? nil : id.title }
+    }
+
+    public func displayGroups(for filter: Filter = .all) -> [DisplayGroup] {
+        let order: [Filter] = filter == .all
+            ? [.available, .attention, .probeDisabled, .unverified, .quota, .dead]
+            : [filter]
+        let visibleIDs = filter == .all ? Set(all.map(\.id)) : nil
+        return order.compactMap { category in
+            let entries = rows(for: category).filter { visibleIDs?.contains($0.id) ?? true }
+            return entries.isEmpty ? nil : DisplayGroup(id: category, entries: entries)
         }
     }
 

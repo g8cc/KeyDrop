@@ -2153,6 +2153,7 @@ struct PanelView: View {
     @State private var showStatusDetail = false
     @State private var showBulkDeleteConfirm = false
     @State private var pendingDeletionIDs: [String] = []
+    @State private var collapsedHistoryGroups: Set<HistorySections.Filter> = [.quota, .dead]
     @State private var toastText: String?
     @State private var dropTargeted = false
     @FocusState private var inputFocused: Bool
@@ -2667,9 +2668,35 @@ struct PanelView: View {
         )
     }
 
+    private func historyGroupHeader(_ group: HistorySections.DisplayGroup, expanded: Bool) -> some View {
+        Button {
+            if collapsedHistoryGroups.contains(group.id) {
+                collapsedHistoryGroups.remove(group.id)
+            } else {
+                collapsedHistoryGroups.insert(group.id)
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                Text("\(group.title ?? "") · \(group.entries.count)").fontWeight(.semibold)
+                Spacer()
+                if group.id == .quota { Text("充值后可刷新重试").foregroundStyle(.secondary) }
+                if group.id == .dead { Text("最近探测失败，可刷新重试").foregroundStyle(.secondary) }
+            }
+            .font(.system(size: 10.5))
+            .padding(8)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
+        }
+        .buttonStyle(.borderless)
+        .disabled(!state.historyQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || state.historyFilter != .all)
+        .accessibilityIdentifier("provider-group-" + group.id.rawValue)
+        .padding(.top, 6)
+    }
+
     private var historyBlock: some View {
         let sections = HistorySections(state.core.history.presentationSnapshot(), query: state.historyQuery)
         let rows = sections.rows(for: state.historyFilter)
+        let groups = sections.displayGroups(for: state.historyFilter)
         let searching = !state.historyQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let filtered = searching || state.historyFilter != .all
         return VStack(alignment: .leading, spacing: 8) {
@@ -2712,7 +2739,7 @@ struct PanelView: View {
             HStack(spacing: 8) {
                 Text(filtered ? "显示 \(rows.count) / 共 \(sections.totalCount) 个" : "共 \(sections.totalCount) 个 · 已验证可用 \(sections.okCount) 个")
                 Spacer()
-                Text("最近导入在前")
+                Text("组内最近导入在前")
                 if filtered {
                     Button("显示全部") {
                         state.historyQuery = ""
@@ -2759,7 +2786,19 @@ struct PanelView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 22)
                         }
-                        ForEach(rows, id: \.id) { e in historyRow(e).id(e.id) }
+                        ForEach(groups) { group in
+                            let expanded = group.title == nil || filtered || !collapsedHistoryGroups.contains(group.id)
+                            if group.title != nil {
+                                historyGroupHeader(group, expanded: expanded)
+                            } else if groups.count > 1 {
+                                Divider().opacity(0.3).padding(.vertical, 6)
+                            }
+                            if expanded {
+                                ForEach(group.entries, id: \.id) { e in
+                                    historyRow(e).id(e.id)
+                                }
+                            }
+                        }
                     }
                 }
                 .frame(maxHeight: .infinity)
@@ -2767,7 +2806,10 @@ struct PanelView: View {
                 .onChange(of: state.historyQuery) { _, _ in proxy.scrollTo("provider-list-top", anchor: .top) }
                 .onChange(of: state.highlightPulse, initial: true) { _, pulse in
                     guard let id = state.highlightID else { return }
-                    // 等清空搜索/筛选后的 LazyVStack 完成更新，再定位新记录或重复记录。
+                    if let group = groups.first(where: { $0.entries.contains(where: { $0.id == id }) }) {
+                        collapsedHistoryGroups.remove(group.id)
+                    }
+                    // 等清空搜索/筛选并展开所属分组后，再定位新记录或重复记录。
                     DispatchQueue.main.async {
                         guard state.highlightID == id, state.highlightPulse == pulse else { return }
                         proxy.scrollTo(id, anchor: .top)
