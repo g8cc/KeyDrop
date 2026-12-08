@@ -60,10 +60,25 @@ enum ProbePolicyTests {
             entry.probeLog = [ProbePoint(t: 1, ms: 1, ok: true)]
             let old = try JSONEncoder().encode(entry)
             t.expect(try JSONDecoder().decode(HistoryEntry.self, from: old).isProbeEnabled, "旧 JSON 无字段仍启用")
+            entry.targets = ["ccswitch-opencode", "cpa", "dsh", "grok", "magpie"]
+            entry.ccProviderID = "cc-provider-policy"
+            entry.cpaConfigPath = "/tmp/keydrop-policy-cpa.yaml"
+            entry.grokConfigPath = "/tmp/keydrop-policy-grok.json"
+            entry.magpieDestinationID = "magpie-policy"
+            let originalTargets = entry.targets
+            let originalCCProviderID = entry.ccProviderID
+            let originalCPAConfigPath = entry.cpaConfigPath
+            let originalGrokConfigPath = entry.grokConfigPath
+            let originalMagpieDestinationID = entry.magpieDestinationID
             try core.history.append(entry)
             _ = try core.setProbeEnabled(entryIDPrefix: entry.id, enabled: false)
             let saved = HistoryStore().find(idPrefix: entry.id)!
             t.expect(!saved.isProbeEnabled, "重启后仍禁用")
+            t.equal(saved.targets, originalTargets, "停止探测不删除转发目标")
+            t.equal(saved.ccProviderID, originalCCProviderID, "停止探测保留 cc-switch 归属")
+            t.equal(saved.cpaConfigPath, originalCPAConfigPath, "停止探测保留 CPA 配置归属")
+            t.equal(saved.grokConfigPath, originalGrokConfigPath, "停止探测保留 Grok 配置归属")
+            t.equal(saved.magpieDestinationID, originalMagpieDestinationID, "停止探测保留 Magpie 归属")
             t.equal(saved.probeLog?.count, 1, "禁用保留历史轨迹")
             t.equal(saved.availability, .probeDisabled, "禁用不冒充当前可用")
             t.expect(!saved.healthColor.ok, "禁用不显示可用绿灯")

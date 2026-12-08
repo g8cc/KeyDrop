@@ -2,6 +2,7 @@ import AppKit
 import QuartzCore
 import SwiftUI
 import KeyDropCore
+import os
 
 weak var appDelegateWeak: AppDelegate?
 enum AppDelegateRef { static var shared: AppDelegate? { appDelegateWeak } }
@@ -16,7 +17,8 @@ if args.contains("--self-test") { exit(runMetricSelfTests() == 0 ? 0 : 1) }
 let output = argument("--output", default: NSTemporaryDirectory() + "keydrop-visible-scroll-" + UUID().uuidString)
 let runID = UUID().uuidString
 let providerCount = Int(argument("--providers", default: "134")) ?? 134
-let seconds = Double(argument("--seconds", default: "8")) ?? 8
+let seconds = Double(argument("--seconds", default: "15")) ?? 15
+let signpostsEnabled = args.contains("--signposts")
 precondition((1...1000).contains(providerCount) && (2...30).contains(seconds))
 try FileManager.default.createDirectory(atPath: output, withIntermediateDirectories: true)
 setbuf(stdout, nil)
@@ -77,7 +79,6 @@ let entries = (0..<providerCount).map { i -> HistoryEntry in
     e.modelProbeLog = Dictionary(uniqueKeysWithValues: models.map { ($0, Array(repeating: point, count: 14)) })
     return e
 }
-for e in entries { try Core.shared.history.append(e) }
 let fixtureSetupMS = (CACurrentMediaTime() - fixtureSetupStart) * 1000
 var initialLayoutMS: Double = 0
 print(String(format: "Fixture setup: %.2fms", fixtureSetupMS))
@@ -97,7 +98,11 @@ final class ScrollSampler: NSObject {
     var displayLink: CADisplayLink?
     var samples: [FrameSample] = []
     var phaseIndex = -1
-    let phases = ["idle", "wheel", "thumb-first", "thumb-repeat"]
+    let phases = ["idle", "wheel", "load-through", "thumb-first", "thumb-repeat"]
+    var paginationCoverage = PaginationCoverage()
+    weak var paginationView: HistoryPageLoadView?
+    var lastPaginationObservation: Double = 0
+    var loadedAtPhaseStart: [String: Int] = [:]
     var phaseStart = CACurrentMediaTime()
     var previousCallback: Double?
     var previousDisplay: Double?
@@ -105,10 +110,14 @@ final class ScrollSampler: NSObject {
     var failed = false
     var measurementValid = false
     var startupTimer: Timer?
+    let signposter = OSSignposter(subsystem: "com.keydrop.scrollbenchmark", category: "VisibleScroll")
+    let signpostsEnabled: Bool
+    var phaseSignpost: OSSignpostIntervalState?
 
-    init(panel: NSPanel, host: NSView, scroll: NSScrollView, initialFrontmostPID: Int32?) {
+    init(panel: NSPanel, host: NSView, scroll: NSScrollView, initialFrontmostPID: Int32?, signpostsEnabled: Bool) {
         self.panel = panel; self.host = host; self.scroll = scroll
         self.initialFrontmostPID = initialFrontmostPID
+        self.signpostsEnabled = signpostsEnabled
         expectedFPS = max(1, panel.screen?.maximumFramesPerSecond ?? 60)
         super.init()
     }
@@ -119,7 +128,7 @@ final class ScrollSampler: NSObject {
         displayLink = link
         start = CACurrentMediaTime(); phaseStart = start
         link.add(to: .main, forMode: .common)
-        startupTimer = Timer.scheduledTimer(withTimeInterval: seconds * 4 + 60, repeats: false) { [weak self] _ in
+        startupTimer = Timer.scheduledTimer(withTimeInterval: seconds * 5 + 60, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.finish(error: "显示回调超时，不能把未发生的滚动视为通过") }
         }
         print("Visible scroll pid=\(ProcessInfo.processInfo.processIdentifier), providers=\(providerCount), target=\(expectedFPS)Hz")
@@ -138,9 +147,15 @@ final class ScrollSampler: NSObject {
             return
         }
         let phase = phases[phaseIndex]
+        if time - lastPaginationObservation >= 0.2 {
+            observePagination()
+            lastPaginationObservation = time
+        }
         let interval = previousCallback.map { (time - $0) * 1000 }
         let displayInterval = previousDisplay.map { (link.timestamp - $0) * 1000 }
         previousCallback = time; previousDisplay = link.timestamp
+        let scrollSignpost = signpostsEnabled
+            ? signposter.beginInterval("ScrollMutation", id: .exclusive, "phase=\(phase, privacy: .public)") : nil
         let workStart = CACurrentMediaTime()
         let extent = max(0, (scroll.documentView?.bounds.height ?? 0) - scroll.contentView.bounds.height)
         let elapsed = time - phaseStart
@@ -148,6 +163,9 @@ final class ScrollSampler: NSObject {
         if phase == "idle" { desiredY = 0 }
         else if phase == "wheel" {
             desiredY = min(extent, CGFloat(elapsed * 1200))
+        } else if phase == "load-through" {
+            // 连续到达当前页尾，直到所有分页已加载；小幅往返保留实际滚动样本。
+            desiredY = extent * (Int(elapsed / 0.15).isMultiple(of: 2) ? 1 : 0.98)
         } else {
             let progress = elapsed / seconds
             let fraction = progress < 0.5 ? progress * 2 : (1 - progress) * 2
@@ -166,25 +184,49 @@ final class ScrollSampler: NSObject {
             scroll.reflectScrolledClipView(scroll.contentView)
         }
         let workMS = (CACurrentMediaTime() - workStart) * 1000
+        if let scrollSignpost { signposter.endInterval("ScrollMutation", scrollSignpost) }
         if let interval, let displayInterval {
             samples.append(FrameSample(phase: phase, time: time - start, intervalMS: interval,
                                        displayIntervalMS: displayInterval, scrollWorkMS: workMS,
                                        y: Double(scroll.contentView.bounds.minY),
                                        extent: Double(max(0, (scroll.documentView?.bounds.height ?? 0) - scroll.contentView.bounds.height)),
+                                       documentHeight: Double(scroll.documentView?.bounds.height ?? 0),
+                                       viewportHeight: Double(scroll.contentView.bounds.height),
                                        visible: panel.isVisible && panel.occlusionState.contains(.visible),
                                        active: NSApp.isActive || panel.isKeyWindow || panel.isMainWindow))
         }
     }
 
     func advance(at time: Double) {
-        if phaseIndex >= 0 { printSummary(phases[phaseIndex]) }
+        if phaseIndex >= 0 {
+            printSummary(phases[phaseIndex])
+            if let phaseSignpost { signposter.endInterval("BenchmarkPhase", phaseSignpost); self.phaseSignpost = nil }
+        }
         phaseIndex += 1
         guard phaseIndex < phases.count else { finish(); return }
         guard DisplayReadiness.current().ready else { finish(error: "采样中途显示环境失效"); return }
+        let phase = phases[phaseIndex]
+        if signpostsEnabled { phaseSignpost = signposter.beginInterval("BenchmarkPhase", id: .exclusive, "phase=\(phase, privacy: .public)") }
         phaseStart = CACurrentMediaTime(); previousCallback = nil; previousDisplay = nil
         scroll.contentView.scroll(to: .zero); scroll.reflectScrolledClipView(scroll.contentView)
-        print("phase=\(phases[phaseIndex])")
+        observePagination()
+        loadedAtPhaseStart[phases[phaseIndex]] = paginationCoverage.maximumLoadedCount
+        print("phase=\(phases[phaseIndex]), loaded=\(paginationCoverage.maximumLoadedCount)")
         try? phases[phaseIndex].write(toFile: output + "/phase", atomically: true, encoding: .utf8)
+    }
+
+    func observePagination() {
+        if paginationView?.window == nil {
+            func find(_ view: NSView) -> HistoryPageLoadView? {
+                if let view = view as? HistoryPageLoadView { return view }
+                for child in view.subviews { if let found = find(child) { return found } }
+                return nil
+            }
+            paginationView = find(scroll)
+        }
+        if let view = paginationView {
+            paginationCoverage.observe(loaded: view.loadedCount, total: view.totalCount)
+        }
     }
 
     func printSummary(_ phase: String) {
@@ -206,6 +248,7 @@ final class ScrollSampler: NSObject {
     func finish(error: String? = nil) {
         guard displayLink != nil else { return }
         displayLink?.invalidate(); displayLink = nil; startupTimer?.invalidate()
+        if let phaseSignpost { signposter.endInterval("BenchmarkPhase", phaseSignpost); self.phaseSignpost = nil }
         if let error { print("ERROR: \(error)"); failed = true }
         let frameBudget = 1000.0 / Double(expectedFPS)
         let phaseReports = phases.map { phase in
@@ -214,15 +257,23 @@ final class ScrollSampler: NSObject {
         }
         let focusPreserved = initialFrontmostPID != nil
             && initialFrontmostPID == NSWorkspace.shared.frontmostApplication?.processIdentifier
+        observePagination()
+        let paginationComplete = paginationCoverage.complete(expected: providerCount)
+        if !paginationComplete { print("INVALID: 未加载全部分页（\(paginationCoverage.maximumLoadedCount)/\(providerCount)）") }
         measurementValid = error == nil && focusPreserved && DisplayReadiness.current().ready
-            && phaseReports.allSatisfy(\.measurementValid)
+            && phaseReports.allSatisfy(\.measurementValid) && paginationComplete
         failed = !measurementValid || !phaseReports.allSatisfy(\.withinBudget)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try? encoder.encode(samples).write(to: URL(fileURLWithPath: output + "/frames.json"))
         var report: [String: Any] = ["runID": runID, "providers": providerCount, "targetCallbackHz": expectedFPS,
                                    "status": measurementValid ? (failed ? "performance-failed" : "passed") : "invalid",
                                    "frameBudgetMS": frameBudget, "fixtureSetupMS": fixtureSetupMS,
+                                   "fixtureSource": "in-memory synthetic HistoryEntry array; no history ledger append",
+                                   "signpostsEnabled": signpostsEnabled,
                                    "initialLayoutMS": initialLayoutMS,
+                                   "maximumLoadedProviders": paginationCoverage.maximumLoadedCount,
+                                   "paginationComplete": paginationComplete,
+                                   "loadedAtPhaseStart": loadedAtPhaseStart,
                                    "phases": (try? JSONSerialization.jsonObject(with: encoder.encode(phaseReports))) ?? [],
                                    "measurementValid": measurementValid,
                                    "passed": !failed, "pid": ProcessInfo.processInfo.processIdentifier,
@@ -255,7 +306,7 @@ MainActor.assumeIsolated {
     let state = AppState()
     state.useCC = true; state.useGrok = true; state.useCPA = true; state.useDSH = true; state.useMagpie = true
     let layoutStart = CACurrentMediaTime()
-    let host = NSHostingView(rootView: PanelView(state: state, startServicesOnAppear: false).environment(\.colorScheme, .light))
+    let host = NSHostingView(rootView: PanelView(state: state, fixtureHistoryEntries: entries, startServicesOnAppear: false).environment(\.colorScheme, .light))
     let screen = NSScreen.main!
     let size = NSSize(width: 840, height: min(740, screen.visibleFrame.height - 40))
     let rect = NSRect(x: screen.visibleFrame.maxX - size.width - 20, y: screen.visibleFrame.minY + 20,
@@ -274,7 +325,7 @@ MainActor.assumeIsolated {
     guard let scroll = scrollViews(host).max(by: {
         ($0.documentView?.bounds.height ?? 0) < ($1.documentView?.bounds.height ?? 0)
     }), scroll.documentView != nil else { fatalError("Missing provider scroll view") }
-    let sampler = ScrollSampler(panel: panel, host: host, scroll: scroll, initialFrontmostPID: initialFrontmostPID)
+    let sampler = ScrollSampler(panel: panel, host: host, scroll: scroll, initialFrontmostPID: initialFrontmostPID, signpostsEnabled: signpostsEnabled)
     app.finishLaunching()
     DispatchQueue.main.async { sampler.begin() }
     app.run()

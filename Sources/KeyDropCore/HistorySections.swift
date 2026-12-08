@@ -71,7 +71,7 @@ public struct HistorySections {
                 okCount += 1
             }
             if !terms.isEmpty {
-                let haystack = ([e.id, e.name, e.url, e.keyMasked, e.model] + (e.models ?? []))
+                let haystack = ([e.id, e.name, e.url, e.keyMasked, e.model] + (e.models ?? []) + e.tags)
                     .compactMap { $0 }.joined(separator: " ").lowercased()
                 guard terms.allSatisfy({ haystack.contains($0) }) else { continue }
             }

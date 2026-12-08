@@ -69,7 +69,7 @@ public struct HistoryEntry: Codable {
     private enum CodingKeys: String, CodingKey {
         case id, ts, raw, format, name, url, model, models, key, keyMasked, targets
         case probeEnabled, probePolicyUpdatedAt
-        case ccProviderID, ccRenamedFrom, ccRenamedTo, cpaConfigPath, grokConfigPath, status, note
+        case ccProviderID, ccRenamedFrom, ccRenamedTo, cpaConfigPath, grokConfigPath, status, note, tags
         case health, healthDetail, healthAt
         case ccMissing
         case clashFile
@@ -145,6 +145,13 @@ public struct HistoryEntry: Codable {
     public var grokConfigPath: String?
     public var status: String
     public var note: String?
+    /// 用户维护的 Provider 标签(仅作本地标记，不代表系统已核实该标签内容)。
+    public var tags: [String] = [] {
+        didSet {
+            let normalized = Self.normalizedTags(tags)
+            if tags != normalized { tags = normalized }
+        }
+    }
     public var health: String?
     public var healthDetail: String?
     public var healthAt: TimeInterval?
@@ -394,6 +401,7 @@ public struct HistoryEntry: Codable {
         } else if let v = verifyVerdict {
             lines.append("真伪鉴定: \(v)")
         }
+        if !tags.isEmpty { lines.append("标签: " + tags.joined(separator: "、")) }
         if let n = note, !n.isEmpty { lines.append("备注: \(String(n.prefix(200)))") }
         lines.append("写入: \(Self.targetLabels(targets).joined(separator: " · "))")
         lines.append("ID \(id.prefix(8)) · 导入 \(Self.shortTime(ts)) · \(format)")
@@ -521,6 +529,7 @@ public struct HistoryEntry: Codable {
         grokConfigPath: String? = nil,
         status: String,
         note: String? = nil,
+        tags: [String] = [],
         health: String? = nil,
         healthDetail: String? = nil,
         healthAt: TimeInterval? = nil,
@@ -554,6 +563,7 @@ public struct HistoryEntry: Codable {
         self.grokConfigPath = grokConfigPath
         self.status = status
         self.note = note
+        self.tags = Self.normalizedTags(tags)
         self.health = health
         self.healthDetail = healthDetail
         self.healthAt = healthAt
@@ -568,6 +578,19 @@ public struct HistoryEntry: Codable {
         self.viaCPAAt = viaCPAAt
         self.probeLog = probeLog
         self.modelProbeLog = modelProbeLog
+    }
+
+    /// Normalize user labels while preserving the first spelling and order.
+    /// Empty labels and case-insensitive duplicates are ignored so the row stays compact.
+    public static func normalizedTags(_ values: [String]) -> [String] {
+        var seen = Set<String>()
+        return values.compactMap { raw in
+            let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty else { return nil }
+            let key = value.lowercased()
+            guard seen.insert(key).inserted else { return nil }
+            return value
+        }
     }
 
     public init(from decoder: Decoder) throws {
@@ -598,6 +621,7 @@ public struct HistoryEntry: Codable {
         grokConfigPath = try c.decodeIfPresent(String.self, forKey: .grokConfigPath)
         status = try c.decode(String.self, forKey: .status)
         note = try c.decodeIfPresent(String.self, forKey: .note)
+        tags = Self.normalizedTags(try c.decodeIfPresent([String].self, forKey: .tags) ?? [])
         health = try c.decodeIfPresent(String.self, forKey: .health)
         healthDetail = try c.decodeIfPresent(String.self, forKey: .healthDetail)
         healthAt = try c.decodeIfPresent(TimeInterval.self, forKey: .healthAt)
@@ -646,6 +670,7 @@ public struct HistoryEntry: Codable {
         try c.encodeIfPresent(grokConfigPath, forKey: .grokConfigPath)
         try c.encode(status, forKey: .status)
         try c.encodeIfPresent(note, forKey: .note)
+        if !tags.isEmpty { try c.encode(tags, forKey: .tags) }
         try c.encodeIfPresent(health, forKey: .health)
         try c.encodeIfPresent(healthDetail, forKey: .healthDetail)
         try c.encodeIfPresent(healthAt, forKey: .healthAt)
@@ -1017,6 +1042,32 @@ public final class HistoryStore {
         }
     }
 
+    /// Atomically replace the user labels on one active/deleted row.
+    /// This dedicated path avoids making callers rewrite a whole provider snapshot.
+    @discardableResult
+    public func setTags(id: String, tags: [String]) throws -> HistoryEntry {
+        let normalized = HistoryEntry.normalizedTags(tags)
+        lock.lock()
+        defer { lock.unlock() }
+        return try FileLock.withLock(FileLock.lockPath(for: fileURL.path)) {
+            refreshIfExternalChangeLocked()
+            guard let i = _items.firstIndex(where: { $0.id == id }) else {
+                throw ParseError.io("历史记录中找不到: \(id)")
+            }
+            guard _items[i].tags != normalized else { return _items[i] }
+            let previous = _items[i]
+            _items[i].tags = normalized
+            _items[i].updatedAt = max(Date().timeIntervalSince1970, (previous.updatedAt ?? 0).nextUp)
+            do {
+                try saveLockedNoFlock(dirtyIDs: [id])
+            } catch {
+                _items[i] = previous
+                throw error
+            }
+            return _items[i]
+        }
+    }
+
     public func update(_ e: HistoryEntry) throws {
         lock.lock()
         defer { lock.unlock() }
@@ -1024,6 +1075,9 @@ public final class HistoryStore {
             refreshIfExternalChangeLocked()
             guard let i = _items.firstIndex(where: { $0.id == e.id }) else { return }
             var merged = e
+            // Tags are user metadata. Long-running probes and reconciliations may carry an
+            // older snapshot; never let that snapshot erase a label added meanwhile.
+            merged.tags = _items[i].tags
             merged.probeEnabled = _items[i].probeEnabled
             merged.probePolicyUpdatedAt = _items[i].probePolicyUpdatedAt
             if _items[i].probeConfigurationID != e.probeConfigurationID { merged.legacyProbeInvalidated = true }
@@ -1074,7 +1128,7 @@ public final class HistoryStore {
             merge(\.probeEnabled); merge(\.probePolicyUpdatedAt)
             merge(\.key); merge(\.poolKeys); merge(\.keyMasked); merge(\.targets)
             merge(\.ccProviderID); merge(\.ccRenamedFrom); merge(\.ccRenamedTo)
-            merge(\.cpaConfigPath); merge(\.grokConfigPath); merge(\.status); merge(\.note)
+            merge(\.cpaConfigPath); merge(\.grokConfigPath); merge(\.status); merge(\.note); merge(\.tags)
             merge(\.ccMissing); merge(\.clashFile); merge(\.deletedAt)
             merge(\.verifyVerdict); merge(\.verifyVerdicts); merge(\.dshMissingAt)
             merge(\.apiStyle); merge(\.magpieDestinationID); merge(\.targetSyncErrors)
@@ -1478,6 +1532,8 @@ public final class HistoryStore {
         let previous = _items
         for var e in entries {
             if let i = _items.firstIndex(where: { $0.id == e.id }) {
+                // Tags are local user metadata; bulk health/feed snapshots never erase them.
+                e.tags = _items[i].tags
                 // Bulk/feed writers may strengthen protection, but only the explicit setter can lift it.
                 e.probeEnabled = _items[i].isProbeEnabled && e.isProbeEnabled
                 e.probePolicyUpdatedAt = [_items[i].probePolicyUpdatedAt, e.probePolicyUpdatedAt].compactMap { $0 }.max()

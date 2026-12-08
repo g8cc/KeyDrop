@@ -120,6 +120,15 @@ public final class Core {
         return updated
     }
 
+    /// Replace only the local labels for a Provider; probe/reconciliation snapshots cannot erase them.
+    @discardableResult
+    public func setProviderTags(entryIDPrefix: String, tags: [String]) throws -> HistoryEntry {
+        guard let entry = history.find(idPrefix: entryIDPrefix) else {
+            throw ParseError.io("历史记录中找不到: \(entryIDPrefix)")
+        }
+        return try history.setTags(id: entry.id, tags: tags)
+    }
+
     private func currentProbeAllowed(_ entry: HistoryEntry) -> Bool {
         guard entry.isProbeEnabled, let latest = history.find(idPrefix: entry.id) else { return false }
         return latest.status == "active" && latest.isProbeEnabled && latest.probePolicyUpdatedAt == entry.probePolicyUpdatedAt
@@ -2086,6 +2095,8 @@ public final class Core {
                         e.magpieDestinationID = desired.magpieDestinationID
                     }
                     var merged = e
+                    // Provider 标签属于本机用户元数据，不随维护者的远端快照覆盖。
+                    merged.tags = local.tags
                     merged.probeEnabled = local.isProbeEnabled && e.isProbeEnabled
                     merged.probePolicyUpdatedAt = [local.probePolicyUpdatedAt, e.probePolicyUpdatedAt].compactMap { $0 }.max()
                     if e.models == nil && e.model == nil {

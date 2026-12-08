@@ -17,8 +17,26 @@ struct FrameSample: Codable {
     let scrollWorkMS: Double
     let y: Double
     let extent: Double
+    let documentHeight: Double
+    let viewportHeight: Double
     let visible: Bool
     let active: Bool
+}
+
+// 必须覆盖所有分页，不能把只渲染首批的结果当成完整列表验收。
+struct PaginationCoverage {
+    private(set) var maximumLoadedCount = 0
+    private(set) var reportedTotalCount = 0
+    private var invalid = false
+
+    mutating func observe(loaded: Int, total: Int) {
+        guard loaded >= 0, total >= loaded else { invalid = true; return }
+        maximumLoadedCount = max(maximumLoadedCount, loaded)
+        reportedTotalCount = total
+    }
+    func complete(expected: Int) -> Bool {
+        !invalid && expected > 0 && reportedTotalCount == expected && maximumLoadedCount == expected
+    }
 }
 
 func timingStats(_ values: [Double]) -> [String: Double] {
@@ -41,6 +59,14 @@ struct PhaseResult: Codable {
     let scrollSpan: Double
     let maximumExtent: Double
     let scrollRangeCoverage: Double
+    let firstDocumentHeight: Double?
+    let lastDocumentHeight: Double?
+    let firstViewportHeight: Double?
+    let lastViewportHeight: Double?
+    let firstY: Double?
+    let lastY: Double?
+    let reachedTop: Bool
+    let reachedBottom: Bool
     let gapsOver100MS: Int
     let invalidReasons: [String]
     let measurementValid: Bool
@@ -56,6 +82,15 @@ func evaluatePhase(_ phase: String, samples: [FrameSample], frameBudgetMS: Doubl
     let ys = frames.map(\.y)
     let span = (ys.max() ?? 0) - (ys.min() ?? 0)
     let extent = frames.map(\.extent).max() ?? 0
+    let first = frames.first
+    let last = frames.last
+    let geometryValid = frames.allSatisfy { frame in
+        frame.documentHeight.isFinite && frame.documentHeight > 0
+            && frame.viewportHeight.isFinite && frame.viewportHeight > 0
+            && abs(max(0, frame.documentHeight - frame.viewportHeight) - frame.extent) <= 2
+    }
+    let reachedTop = frames.contains { $0.y <= 1 }
+    let reachedBottom = frames.contains { $0.extent > 0 && abs($0.extent - $0.y) <= 2 }
     // LazyVStack 的内容高度在冷滚动时会由估算值收敛；按同次实际偏移/高度核对覆盖范围，
     // 不能把早期高估的总高度当成之后必须达到的绝对位置。
     let positions = frames.filter { $0.extent.isFinite && $0.extent > 0 && $0.y.isFinite }
@@ -71,10 +106,12 @@ func evaluatePhase(_ phase: String, samples: [FrameSample], frameBudgetMS: Doubl
         || !$0.scrollWorkMS.isFinite || $0.scrollWorkMS < 0 || !$0.y.isFinite || !$0.extent.isFinite }) {
         reasons.append("含无效时间或位置")
     }
+    if !geometryValid { reasons.append("文档高度、可视高度与滚动范围不一致") }
     if phase != "idle" {
         if movement < 20 { reasons.append("实际滚动不足 20 次") }
         if extent <= 0 { reasons.append("没有可滚动内容") }
         if phase.hasPrefix("thumb") && coverage < 0.8 { reasons.append("未覆盖至少 80% 的滚动范围") }
+        if phase.hasPrefix("thumb") && (!reachedTop || !reachedBottom) { reasons.append("未观察到滚动范围两端") }
         if phase == "wheel" && span < min(500, extent * 0.5) { reasons.append("滚轮位移不足") }
     }
     let budgetOK = frameBudgetMS.isFinite && frameBudgetMS > 0
@@ -84,6 +121,9 @@ func evaluatePhase(_ phase: String, samples: [FrameSample], frameBudgetMS: Doubl
                        callbackMS: timing, scrollWorkMS: timingStats(frames.map(\.scrollWorkMS)),
                        displayTimestampMS: timingStats(frames.map(\.displayIntervalMS)),
                        movedCallbacks: movement, scrollSpan: span, maximumExtent: extent, scrollRangeCoverage: coverage,
+                       firstDocumentHeight: first?.documentHeight, lastDocumentHeight: last?.documentHeight,
+                       firstViewportHeight: first?.viewportHeight, lastViewportHeight: last?.viewportHeight,
+                       firstY: first?.y, lastY: last?.y, reachedTop: reachedTop, reachedBottom: reachedBottom,
                        gapsOver100MS: frames.filter { $0.intervalMS > 100 }.count,
                        invalidReasons: reasons, measurementValid: reasons.isEmpty, withinBudget: budgetOK)
 }
@@ -115,7 +155,7 @@ func runMetricSelfTests() -> Int {
             FrameSample(phase: phase, time: Double(i) / 60 * timeScale, intervalMS: gap,
                         displayIntervalMS: budget, scrollWorkMS: 0.2,
                         y: moving ? Double(i) / Double(max(1, count - 1)) * span : 0,
-                        extent: 1000, visible: visible, active: active)
+                        extent: 1000, documentHeight: 1200, viewportHeight: 200, visible: visible, active: active)
         }
     }
     func evaluate(_ frames: [FrameSample], phase: String = "thumb-first") -> PhaseResult {
@@ -135,13 +175,24 @@ func runMetricSelfTests() -> Int {
         let extent = index < 20 ? 3000.0 : 1000.0
         return FrameSample(phase: frame.phase, time: frame.time, intervalMS: frame.intervalMS,
                            displayIntervalMS: frame.displayIntervalMS, scrollWorkMS: frame.scrollWorkMS,
-                           y: frame.y / frame.extent * extent, extent: extent, visible: true, active: false)
+                           y: frame.y / frame.extent * extent, extent: extent,
+                           documentHeight: extent + 200, viewportHeight: 200, visible: true, active: false)
     }
     check(evaluate(changingExtent).measurementValid, "冷滚动高度估算变化时按当时实际范围验证覆盖")
+    check(evaluate(fixture()).reachedTop && evaluate(fixture()).reachedBottom,
+          "记录相对文档高度的顶部和底部边界")
+    let inconsistentGeometry = fixture().map { frame in
+        FrameSample(phase: frame.phase, time: frame.time, intervalMS: frame.intervalMS,
+                    displayIntervalMS: frame.displayIntervalMS, scrollWorkMS: frame.scrollWorkMS,
+                    y: frame.y, extent: frame.extent, documentHeight: frame.documentHeight + 80,
+                    viewportHeight: frame.viewportHeight, visible: frame.visible, active: frame.active)
+    }
+    check(!evaluate(inconsistentGeometry).measurementValid, "文档/viewport 高度不一致时拒绝可见验收")
     let incompleteChangingExtent = changingExtent.map { frame in
         FrameSample(phase: frame.phase, time: frame.time, intervalMS: frame.intervalMS,
                     displayIntervalMS: frame.displayIntervalMS, scrollWorkMS: frame.scrollWorkMS,
-                    y: frame.y * 0.5, extent: frame.extent, visible: true, active: false)
+                    y: frame.y * 0.5, extent: frame.extent, documentHeight: frame.documentHeight,
+                    viewportHeight: frame.viewportHeight, visible: true, active: false)
     }
     check(!evaluate(incompleteChangingExtent).measurementValid, "高度变化不能掩盖只滚动半程")
     let hitch = evaluate(fixture(gap: 120))
@@ -152,6 +203,15 @@ func runMetricSelfTests() -> Int {
     check(evaluate(fixture("idle", moving: false), phase: "idle").passed, "静止基线无需滚动")
     check(!evaluate(fixture("wheel", span: 100), phase: "wheel").measurementValid, "滚轮需要足够实际位移")
     check(!evaluate(fixture("unrelated")).measurementValid, "其他阶段样本不能填补当前阶段")
+    var pagination = PaginationCoverage()
+    check(!pagination.complete(expected: 134), "未观察到分页状态不能通过完整列表验收")
+    pagination.observe(loaded: 20, total: 134)
+    check(!pagination.complete(expected: 134), "仅加载首批不能冒充全部 Provider 验收")
+    pagination.observe(loaded: 134, total: 134)
+    check(pagination.complete(expected: 134), "确认加载到末页才算完整覆盖")
+    check(!pagination.complete(expected: 135), "实际总数不符不能通过")
+    pagination.observe(loaded: 135, total: 134)
+    check(!pagination.complete(expected: 134), "非法分页计数不能通过")
     print("可见滚动采样自检：\(assertions) 断言，\(failures) 失败")
     return failures
 }

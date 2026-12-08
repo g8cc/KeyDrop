@@ -72,8 +72,11 @@ MainActor.assumeIsolated {
         try! bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: output + "/" + name + ".png"))
     }
     func rowIsVisible(_ id: String) -> Bool {
-        guard let index = entries.firstIndex(where: { $0.id == id }),
-              let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return false }
+        guard let index = entries.firstIndex(where: { $0.id == id }) else { return false }
+        return renderedTextContains("fixture-\(index).invalid")
+    }
+    func renderedTextContains(_ fragment: String) -> Bool {
+        guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return false }
         // 离屏窗口不提供辅助功能树。识别自身已渲染的截图，确认目标行真的画在可见区域。
         host.cacheDisplay(in: host.bounds, to: bitmap)
         guard let image = bitmap.cgImage else { return false }
@@ -87,7 +90,7 @@ MainActor.assumeIsolated {
             func normalized(_ value: String) -> String {
                 value.lowercased().replacingOccurrences(of: "0", with: "o")
             }
-            let expected = normalized("fixture-\(index).invalid")
+            let expected = normalized(fragment)
             return (request.results ?? []).contains { observation in
                 observation.topCandidates(3).contains { normalized($0.string).contains(expected) }
             }
@@ -116,6 +119,7 @@ MainActor.assumeIsolated {
     capture("panel-existing-revealed")
     state.revealHistoryEntry(entries[0].id); pump(0.4)
     check(rowIsVisible(entries[0].id), "定位旧记录后再次导入仍能定位到新记录")
+    capture("panel-repeated-import-revealed")
     state.revealHistoryEntry(entries[3].id); pump(0.4)
     check(rowIsVisible(entries[3].id), "定位失败记录会自动展开原本折叠的失败分组")
     capture("panel-failed-revealed")
@@ -138,6 +142,88 @@ MainActor.assumeIsolated {
     host.rootView = PanelView(state: state, startServicesOnAppear: false).environment(\.colorScheme, .dark)
     pump()
     capture("panel-dark-800")
+    // 原生触发器：预创建但不在可见区时不能加载，当前页只触发一次。
+    let triggerWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 120),
+                                 styleMask: .borderless, backing: .buffered, defer: false)
+    let triggerScroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 240, height: 120))
+    let triggerDocument = NSView(frame: NSRect(x: 0, y: 0, width: 240, height: 2000))
+    let trigger = HistoryPageLoadView(frame: NSRect(x: 0, y: 1968, width: 240, height: 32))
+    triggerDocument.addSubview(trigger)
+    triggerScroll.documentView = triggerDocument
+    triggerWindow.contentView = triggerScroll
+    var triggerCalls = 0
+    var triggerPages = HistoryPagination()
+    triggerScroll.contentView.scroll(to: .zero)
+    trigger.configure(cursor: triggerPages.cursor, loadedCount: 20, totalCount: 60) { triggerCalls += 1 }
+    pump()
+    check(triggerCalls == 0, "预创建的页尾尚未进入可见区时不自动加载")
+    triggerScroll.contentView.scroll(to: NSPoint(x: 0, y: 1880)); pump()
+    check(triggerCalls == 1, "页尾进入当前列表可见区后触发下一批")
+    triggerScroll.reflectScrolledClipView(triggerScroll.contentView); pump()
+    check(triggerCalls == 1, "同一页尾重复通知不重复加载")
+    triggerDocument.setFrameSize(NSSize(width: 240, height: 4000))
+    trigger.setFrameOrigin(NSPoint(x: 0, y: 3968))
+    triggerPages.loadNextPage(after: triggerPages.cursor, totalCount: 60)
+    trigger.configure(cursor: triggerPages.cursor, loadedCount: 40, totalCount: 60) { triggerCalls += 1 }
+    pump()
+    check(triggerCalls == 1, "追加后新页尾离开可见区，不会一口气加载全部")
+    triggerScroll.contentView.scroll(to: NSPoint(x: 0, y: 3880)); pump()
+    check(triggerCalls == 2, "下一次触底继续加载后续分页")
+    trigger.stopObserving()
+    triggerWindow.orderOut(nil)
+
+    // 单独验证 61 条结果的完整分页，避免仅首屏截图掩盖后续记录未加载。
+    for i in 0..<61 {
+        var entry = entries[5]
+        entry.id = String(format: "pagination-fixture-%04d", i)
+        entry.name = "分页专用 Provider \(i)"
+        entry.url = "https://pagination-\(i).invalid/v1"
+        entry.ts = now + Double(61 - i)
+        if i == 60 {
+            let models = (0..<26).map { "pagination-model-\($0)" }
+            entry.model = models.first
+            entry.models = models
+            entry.modelProbeLog = Dictionary(uniqueKeysWithValues: models.map {
+                ($0, [ProbePoint(t: now, ms: 160, ok: true)])
+            })
+        }
+        try! Core.shared.history.append(entry)
+    }
+    state.historyVersion += 1
+    state.historyQuery = "pagination-fixture"; pump(0.4)
+    func pageLoadViews(_ view: NSView) -> [HistoryPageLoadView] {
+        (view as? HistoryPageLoadView).map { [$0] } ?? view.subviews.flatMap(pageLoadViews)
+    }
+    let list = scrollViews(host).max { ($0.documentView?.bounds.height ?? 0) < ($1.documentView?.bounds.height ?? 0) }!
+    func loadedCount() -> Int { pageLoadViews(host).map(\.loadedCount).max() ?? 0 }
+    // 懒布局可能尚未创建页尾；先滚到首批末端，原生可见性触发器应只追加一批。
+    let firstHeight = list.documentView!.bounds.height
+    check(firstHeight < 5000, "61 条结果首次仅提交首批行，不一次性撑开整表")
+    var observedPages: [Int] = []
+    for _ in 0..<24 {
+        let extent = max(0, list.documentView!.bounds.height - list.contentView.bounds.height)
+        list.contentView.scroll(to: NSPoint(x: 0, y: extent))
+        list.reflectScrolledClipView(list.contentView)
+        pump(0.2)
+        let count = loadedCount()
+        if count > 0 && observedPages.last != count { observedPages.append(count) }
+        if count == 61 { break }
+    }
+    check(loadedCount() == 61, "连续触底能自动加载到第 61 条，不停在第二页")
+    check(observedPages.allSatisfy { [20, 40, 60, 61].contains($0) }, "自动加载遵守 20 条批次及末页边界")
+    pump(0.4)
+    check(loadedCount() == 61, "末页重复可见不再重复追加")
+    state.historyQuery = "pagination-fixture-0060"; pump(0.4)
+    check(renderedTextContains("pagination-60.invalid"), "未在首批的记录可直接从完整历史中搜索")
+    state.historyQuery = "pagination-fixture"; pump(0.4)
+    check(list.documentView!.bounds.height < 5000, "更换查询后分页重置为首批")
+    state.revealHistoryEntry("pagination-fixture-0060"); pump(0.6)
+    check(renderedTextContains("pagination-60.invalid"), "重复导入直接定位末页 26 模型长行，名称不会被裁掉")
+    capture("panel-pagination-revealed")
+    state.revealHistoryEntry("pagination-fixture-0000"); pump(0.6)
+    check(renderedTextContains("pagination-0.invalid"), "浏览末页后再次导入能准确返回首批记录")
+    capture("panel-pagination-returned")
+    check(!window.isVisible, "分页验收始终保持离屏，不影响当前窗口")
     window.orderOut(nil)
 }
 print("Panel 布局回归: \(failures) 失败；截图: \(output)")

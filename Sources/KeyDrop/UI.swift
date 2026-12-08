@@ -133,6 +133,7 @@ final class AppState: ObservableObject {
     @Published var historyQuery = ""
     @Published var historyFilter: HistorySections.Filter = .all
     @Published var refreshingID: String?
+    @Published private(set) var probeChangingIDs: Set<String> = []
     @Published var isBusy = false
     @Published var busyLabel = ""
     @Published private(set) var importCanCancel = false
@@ -579,15 +580,38 @@ final class AppState: ObservableObject {
     }
 
     func setProbeEnabled(_ id: String, enabled: Bool) {
+        guard !probeChangingIDs.contains(id) else { return }
+        probeChangingIDs.insert(id)
         Task { @MainActor in
+            defer { probeChangingIDs.remove(id) }
             do {
                 let updated = try await runOffPool {
                     try Core.shared.setProbeEnabled(entryIDPrefix: id, enabled: enabled)
                 }
                 if editTarget?.id == id { editTarget = updated }
                 historyVersion += 1
-                setStatus(enabled ? "已允许此 provider 探测，可点击 ↻ 重测" : "已禁用此 provider 探测；自动巡检和手动验证均已停用", ok: true)
-            } catch { setStatus("修改探测开关失败: \(error.localizedDescription)", ok: false) }
+                let name = updated.name ?? String(updated.id.prefix(8))
+                setStatus(enabled
+                    ? "已恢复探测：\(name)（Provider 记录仍保留）"
+                    : "已停止探测：\(name)（Provider 记录仍保留）", ok: true)
+            } catch {
+                setStatus("修改探测开关失败: \(error.localizedDescription)", ok: false)
+            }
+        }
+    }
+
+    func setProviderTags(_ id: String, tags: [String]) {
+        Task { @MainActor in
+            do {
+                let updated = try await runOffPool {
+                    try Core.shared.setProviderTags(entryIDPrefix: id, tags: tags)
+                }
+                if editTarget?.id == id { editTarget = updated }
+                historyVersion += 1
+                setStatus(updated.tags.isEmpty ? "已清除 Provider 标签" : "Provider 标签已更新", ok: true)
+            } catch {
+                setStatus("修改 Provider 标签失败: \(error.localizedDescription)", ok: false)
+            }
         }
     }
 
@@ -1161,6 +1185,81 @@ enum MonitorPresentation {
     }
 }
 
+private struct ProviderTagsEditor: View {
+    let tags: [String]
+    let onUpdate: ([String]) -> Void
+    @State private var draft = ""
+
+    private func addTag() {
+        let value = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return }
+        onUpdate(HistoryEntry.normalizedTags(tags + [value]))
+        draft = ""
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Provider 标签", systemImage: "tag")
+                    .font(.headline)
+                Spacer()
+                Text("仅本地标记")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if tags.isEmpty {
+                Text("还没有标签。可标记为“疑似数据窃取”、 “暂不信任”等。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), alignment: .leading)],
+                          alignment: .leading, spacing: 6) {
+                    ForEach(tags, id: \.self) { tag in
+                        HStack(spacing: 4) {
+                            Text(tag)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Button {
+                                onUpdate(tags.filter { $0 != tag })
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 10))
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("删除标签 \(tag)")
+                        }
+                        .font(.system(size: 11, weight: .medium))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule().fill(Color.accentColor.opacity(0.12))
+                                .overlay(Capsule().stroke(Color.accentColor.opacity(0.24), lineWidth: 0.7))
+                        )
+                    }
+                }
+            }
+
+            HStack(spacing: 6) {
+                TextField("输入标签后回车", text: $draft)
+                    .accessibilityIdentifier("provider-tags-input")
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(addTag)
+                Button("添加", action: addTag)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            Text("标签只用于你的本地 Provider 管理，不会改变探测结果或自动判定。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .frame(width: 300)
+    }
+}
+
 struct HistoryRow: View {
     /// 单模型监控格条:该模型的采集轨迹;未采集显示浅灰待采格。
     /// 两种状态都用固定格宽 → 总宽恒定,不随模型名长短/记录数变化(用户反馈:有的宽有的窄)
@@ -1242,7 +1341,10 @@ struct HistoryRow: View {
     let onEdit: () -> Void
     let highlighted: Bool
     var onSetProbeEnabled: (String, Bool) -> Void = { _, _ in }
+    var probeChanging: Bool = false
+    var onSetTags: (String, [String]) -> Void = { _, _ in }
     @State private var showDeleteConfirm = false
+    @State private var showTagsEditor = false
     @State private var hovered = false
 
     private var appLaunch: (cmd: String, icon: String, color: Color)? {
@@ -1349,6 +1451,38 @@ struct HistoryRow: View {
                                 )
                                 .help("\(providerContext) · 最近一次 CPA 链路探测失败")
                         }
+                        ForEach(Array(entry.tags.prefix(3)), id: \.self) { tag in
+                            Text(tag)
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.accentColor.opacity(0.11)))
+                                .help("Provider 标签：\(tag)")
+                        }
+                        if entry.tags.count > 3 {
+                            Text("+\(entry.tags.count - 3)")
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .help("还有 \(entry.tags.count - 3) 个 Provider 标签")
+                        }
+                        Button {
+                            showTagsEditor = true
+                        } label: {
+                            Image(systemName: entry.tags.isEmpty ? "tag" : "tag.fill")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(entry.tags.isEmpty ? Color.secondary : Color.accentColor)
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(busy)
+                        .help(entry.tags.isEmpty ? "添加 Provider 标签" : "管理 Provider 标签")
+                        .accessibilityLabel(entry.tags.isEmpty ? "添加 Provider 标签" : "管理 Provider 标签")
+                        .accessibilityIdentifier("provider-tags-button")
+                        .popover(isPresented: $showTagsEditor, arrowEdge: .trailing) {
+                            ProviderTagsEditor(tags: entry.tags) { tags in
+                                onSetTags(entry.id, tags)
+                            }
+                        }
                         monitorBadges(entry)
                     }
                     .font(.system(size: 10))
@@ -1408,15 +1542,26 @@ struct HistoryRow: View {
                     HStack(spacing: 10) {
                         if entry.url != nil && !entry.isDSHOnly {
                             Button { onSetProbeEnabled(entry.id, !entry.isProbeEnabled) } label: {
-                                Image(systemName: entry.isProbeEnabled ? "pause.circle" : "play.circle")
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(.secondary)
+                                if probeChanging {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .frame(width: 14, height: 14)
+                                } else {
+                                    Image(systemName: entry.isProbeEnabled ? "pause.circle" : "eye.slash")
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                             .buttonStyle(.borderless)
-                            .accessibilityLabel(entry.isProbeEnabled ? "禁用此 provider 探测" : "允许此 provider 探测")
-                            .help(entry.isProbeEnabled
-                                ? "禁用此 provider 的所有探测；其他 provider 照常探测"
-                                : "已禁用探测；点击重新允许（不会立即发起请求）")
+                            .disabled(probeChanging)
+                            .accessibilityLabel(probeChanging
+                                ? "正在修改探测状态"
+                                : (entry.isProbeEnabled ? "停止此 provider 探测" : "恢复此 provider 探测"))
+                            .help(probeChanging
+                                ? "正在保存探测状态，Provider 记录不会删除"
+                                : (entry.isProbeEnabled
+                                    ? "停止此 provider 的自动探测；Provider 记录仍保留"
+                                    : "恢复此 provider 的探测；不会删除历史记录"))
                         }
                         if testable {
                             Button {
@@ -2147,13 +2292,44 @@ private final class PlaceholderTextView: NSTextView {
     }
 }
 
+/// 每个惰性项只对应一个标题、分隔线或 Provider，避免跨分组兄弟视图共享滚动定位范围。
+private enum HistoryListItem: Identifiable {
+    case header(HistorySections.DisplayGroup)
+    case separator(HistorySections.Filter)
+    case entry(HistoryEntry)
+
+    enum ID: Hashable {
+        case header(HistorySections.Filter), separator(HistorySections.Filter), entry(String)
+    }
+    var id: ID {
+        switch self {
+        case .header(let group): return .header(group.id)
+        case .separator(let filter): return .separator(filter)
+        case .entry(let entry): return .entry(entry.id)
+        }
+    }
+    static func items(in page: HistoryPagination.Page, groupCount: Int) -> [HistoryListItem] {
+        page.groups.flatMap { group -> [HistoryListItem] in
+            var items: [HistoryListItem] = []
+            if group.source.title != nil { items.append(.header(group.source)) }
+            else if groupCount > 1 { items.append(.separator(group.id)) }
+            items.append(contentsOf: group.entries.map { .entry($0) })
+            return items
+        }
+    }
+}
+
 struct PanelView: View {
     @ObservedObject var state: AppState
+    /// 隔离 UI / 性能夹具直接提供的内存快照；nil 时使用生产历史账本。
+    var fixtureHistoryEntries: [HistoryEntry]? = nil
     var startServicesOnAppear = true
     @State private var showStatusDetail = false
     @State private var showBulkDeleteConfirm = false
     @State private var pendingDeletionIDs: [String] = []
     @State private var collapsedHistoryGroups: Set<HistorySections.Filter> = [.quota, .dead]
+    @State private var historyPagination = HistoryPagination()
+    @State private var historyRevealPulse = 0
     @State private var toastText: String?
     @State private var dropTargeted = false
     @FocusState private var inputFocused: Bool
@@ -2664,14 +2840,28 @@ struct PanelView: View {
             onReimport: { state.doReimport(e.id) },
             onEdit: { state.showEdit(e) },
             highlighted: state.highlightID == e.id && state.highlightPulse > 0,
-            onSetProbeEnabled: { id, enabled in state.setProbeEnabled(id, enabled: enabled) }
+            onSetProbeEnabled: { id, enabled in
+                historyPagination.pin(id)
+                let destination: HistorySections.Filter? = {
+                    if !enabled { return .probeDisabled }
+                    var restored = e
+                    restored.probeEnabled = true
+                    return HistorySections([restored]).displayGroups().first?.id
+                }()
+                if let destination { collapsedHistoryGroups.remove(destination) }
+                state.setProbeEnabled(id, enabled: enabled)
+            },
+            probeChanging: state.probeChangingIDs.contains(e.id),
+            onSetTags: { id, tags in state.setProviderTags(id, tags: tags) }
         )
     }
 
-    private func historyGroupHeader(_ group: HistorySections.DisplayGroup, expanded: Bool) -> some View {
+    private func historyGroupHeader(_ group: HistorySections.DisplayGroup, expanded: Bool,
+                                    onExpand: @escaping () -> Void) -> some View {
         Button {
             if collapsedHistoryGroups.contains(group.id) {
                 collapsedHistoryGroups.remove(group.id)
+                onExpand()
             } else {
                 collapsedHistoryGroups.insert(group.id)
             }
@@ -2694,18 +2884,22 @@ struct PanelView: View {
     }
 
     private var historyBlock: some View {
-        let sections = HistorySections(state.core.history.presentationSnapshot(), query: state.historyQuery)
+        let snapshot = fixtureHistoryEntries ?? state.core.history.presentationSnapshot()
+        let sections = HistorySections(snapshot, query: state.historyQuery)
         let rows = sections.rows(for: state.historyFilter)
         let groups = sections.displayGroups(for: state.historyFilter)
         let searching = !state.historyQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let filtered = searching || state.historyFilter != .all
+        let collapsed: Set<HistorySections.Filter> = filtered ? [] : collapsedHistoryGroups
+        let page = historyPagination.page(in: groups, collapsed: collapsed)
+        let items = HistoryListItem.items(in: page, groupCount: groups.count)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 HStack(spacing: 5) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
-                    TextField("搜名称 / 模型 / URL / ID", text: $state.historyQuery)
+                    TextField("搜名称 / 模型 / 标签 / URL / ID", text: $state.historyQuery)
                         .accessibilityIdentifier("provider-search")
                         .textFieldStyle(.plain)
                         .font(.system(size: 12))
@@ -2786,33 +2980,51 @@ struct PanelView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 22)
                         }
-                        ForEach(groups) { group in
-                            let expanded = group.title == nil || filtered || !collapsedHistoryGroups.contains(group.id)
-                            if group.title != nil {
-                                historyGroupHeader(group, expanded: expanded)
-                            } else if groups.count > 1 {
-                                Divider().opacity(0.3).padding(.vertical, 6)
-                            }
-                            if expanded {
-                                ForEach(group.entries, id: \.id) { e in
-                                    historyRow(e).id(e.id)
+                        ForEach(items) { item in
+                            switch item {
+                            case .header(let group):
+                                let expanded = !collapsed.contains(group.id)
+                                historyGroupHeader(group, expanded: expanded) {
+                                    if let first = group.entries.first {
+                                        historyPagination.reveal(first.id, in: groups, collapsed: collapsedHistoryGroups)
+                                    }
                                 }
+                            case .separator:
+                                Divider().opacity(0.3).padding(.vertical, 6)
+                            case .entry(let entry):
+                                historyRow(entry)
+                                    .background {
+                                        if state.highlightID == entry.id {
+                                            HistoryRevealAnchor(pulse: historyRevealPulse == state.highlightPulse ? historyRevealPulse : 0)
+                                        }
+                                    }
+                                    .id(entry.id)
                             }
                         }
+                        if !rows.isEmpty { historyPageFooter(page) }
                     }
                 }
                 .frame(maxHeight: .infinity)
-                .onChange(of: state.historyFilter) { _, _ in proxy.scrollTo("provider-list-top", anchor: .top) }
-                .onChange(of: state.historyQuery) { _, _ in proxy.scrollTo("provider-list-top", anchor: .top) }
+                .onChange(of: state.historyFilter) { _, _ in
+                    historyPagination.reset()
+                    proxy.scrollTo("provider-list-top", anchor: .top)
+                }
+                .onChange(of: state.historyQuery) { _, _ in
+                    historyPagination.reset()
+                    proxy.scrollTo("provider-list-top", anchor: .top)
+                }
                 .onChange(of: state.highlightPulse, initial: true) { _, pulse in
                     guard let id = state.highlightID else { return }
                     if let group = groups.first(where: { $0.entries.contains(where: { $0.id == id }) }) {
                         collapsedHistoryGroups.remove(group.id)
                     }
-                    // 等清空搜索/筛选并展开所属分组后，再定位新记录或重复记录。
+                    historyRevealPulse = 0
+                    historyPagination.reveal(id, in: groups, collapsed: filtered ? [] : collapsedHistoryGroups)
+                    // 等清空搜索/筛选、展开所属分组并加载目标所在页后，再定位记录。
                     DispatchQueue.main.async {
                         guard state.highlightID == id, state.highlightPulse == pulse else { return }
                         proxy.scrollTo(id, anchor: .top)
+                        historyRevealPulse = pulse
                     }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 4.2) {
                         if state.highlightID == id && state.highlightPulse == pulse { state.highlightID = nil }
@@ -2820,6 +3032,27 @@ struct PanelView: View {
                 }
             }
         }
+    }
+
+    private func historyPageFooter(_ page: HistoryPagination.Page) -> some View {
+        let cursor = historyPagination.cursor
+        let load = { historyPagination.loadNextPage(after: cursor, totalCount: page.totalCount); return }
+        return HStack {
+            Spacer()
+            if page.hasMore {
+                Button("展开分组 \(page.visibleCount) / \(page.totalCount) 条 · 向下滚动加载更多", action: load)
+                    .buttonStyle(.borderless)
+                    .accessibilityIdentifier("provider-load-more")
+            } else {
+                Text("当前展开分组 · 已显示全部 \(page.visibleCount) 条")
+            }
+            Spacer()
+        }
+        .font(.system(size: 10.5))
+        .foregroundStyle(.secondary)
+        .padding(.vertical, 10)
+        .background(HistoryPageLoadTrigger(cursor: cursor, loadedCount: page.visibleCount,
+                                          totalCount: page.totalCount, onLoad: load))
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
@@ -3450,6 +3683,121 @@ struct SettingsSheet: View {
                 davStatus = msg
                 syncing = false
             }
+        }
+    }
+}
+
+// 仅在分页页尾真正进入当前列表的可见区域时加载；LazyVStack 的预创建不算触底。
+struct HistoryPageLoadTrigger: NSViewRepresentable {
+    let cursor: HistoryPagination.Cursor
+    let loadedCount: Int
+    let totalCount: Int
+    let onLoad: () -> Void
+
+    func makeNSView(context: Context) -> HistoryPageLoadView { HistoryPageLoadView() }
+    func updateNSView(_ view: HistoryPageLoadView, context: Context) {
+        view.configure(cursor: cursor, loadedCount: loadedCount, totalCount: totalCount, onLoad: onLoad)
+    }
+    static func dismantleNSView(_ view: HistoryPageLoadView, coordinator: ()) { view.stopObserving() }
+}
+
+final class HistoryPageLoadView: NSView {
+    private var cursor: HistoryPagination.Cursor?
+    private(set) var loadedCount = 0
+    private(set) var totalCount = 0
+    private var onLoad: (() -> Void)?
+    private weak var clip: NSClipView?
+    private var observer: NSObjectProtocol?
+    private var requested = false
+    private var checkPending = false
+
+    func configure(cursor: HistoryPagination.Cursor, loadedCount: Int, totalCount: Int,
+                   onLoad: @escaping () -> Void) {
+        if self.cursor != cursor { requested = false }
+        self.cursor = cursor
+        self.loadedCount = loadedCount
+        self.totalCount = totalCount
+        self.onLoad = onLoad
+        if loadedCount >= totalCount { stopObserving() }
+        else { scheduleCheck() }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); scheduleCheck() }
+    override func viewDidMoveToSuperview() { super.viewDidMoveToSuperview(); scheduleCheck() }
+    override func layout() { super.layout(); scheduleCheck() }
+    override func setFrameOrigin(_ point: NSPoint) { super.setFrameOrigin(point); scheduleCheck() }
+    override func setFrameSize(_ size: NSSize) { super.setFrameSize(size); scheduleCheck() }
+
+    func stopObserving() {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
+        clip = nil
+        onLoad = nil
+    }
+
+    private func scheduleCheck() {
+        guard !checkPending, onLoad != nil, loadedCount < totalCount else { return }
+        checkPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.checkPending = false
+            guard self.onLoad != nil, self.loadedCount < self.totalCount else { return }
+            let currentClip = self.enclosingScrollView?.contentView
+            if self.clip !== currentClip {
+                if let observer = self.observer { NotificationCenter.default.removeObserver(observer) }
+                self.clip = currentClip
+                self.observer = currentClip.map { clip in
+                    clip.postsBoundsChangedNotifications = true
+                    return NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification,
+                        object: clip, queue: .main) { [weak self] _ in self?.scheduleCheck() }
+                }
+            }
+            guard !self.requested, self.loadedCount < self.totalCount,
+                  self.window != nil, !self.isHiddenOrHasHiddenAncestor, !self.bounds.isEmpty,
+                  let clip = currentClip, self.convert(self.bounds, to: clip).intersects(clip.bounds) else { return }
+            self.requested = true
+            self.onLoad?()
+        }
+    }
+
+    deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
+}
+
+/// ScrollViewReader 先加载远处的惰性行，再按实际布局补齐被高度估算裁掉的行首。
+/// 仅高亮记录带此锚点；一次定位只校正一次，不在用户滚动时持续吸附。
+private struct HistoryRevealAnchor: NSViewRepresentable {
+    let pulse: Int
+    func makeNSView(context: Context) -> HistoryRevealAnchorView { HistoryRevealAnchorView() }
+    func updateNSView(_ view: HistoryRevealAnchorView, context: Context) { view.configure(pulse: pulse) }
+    static func dismantleNSView(_ view: HistoryRevealAnchorView, coordinator: ()) { view.configure(pulse: 0) }
+}
+
+private final class HistoryRevealAnchorView: NSView {
+    private var pulse = 0
+    private var completedPulse = 0
+    private var pending = false
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func configure(pulse: Int) { self.pulse = pulse; scheduleAlignment() }
+    override func layout() { super.layout(); scheduleAlignment() }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); scheduleAlignment() }
+    override func setFrameSize(_ size: NSSize) { super.setFrameSize(size); scheduleAlignment() }
+
+    private func scheduleAlignment() {
+        guard pulse > 0, pulse != completedPulse, !pending else { return }
+        pending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pending = false
+            guard self.pulse > 0, self.pulse != self.completedPulse, let window = self.window,
+                  !self.bounds.isEmpty else { return }
+            window.contentView?.layoutSubtreeIfNeeded()
+            let header = NSRect(x: self.bounds.minX, y: self.bounds.minY,
+                                width: self.bounds.width, height: min(32, self.bounds.height))
+            self.scrollToVisible(header)
+            self.completedPulse = self.pulse
         }
     }
 }
