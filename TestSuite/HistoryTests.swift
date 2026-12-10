@@ -216,10 +216,10 @@ enum HistoryTests {
             t.equal(HistorySections.Filter.all.title, "全部 Provider")
             let groups = sections.displayGroups()
             t.equal(groups.map(\.id), [.available, .attention, .probeDisabled, .unverified, .quota, .dead],
-                    "默认恢复独立状态分组，异常记录直接展示")
-            t.expect(groups.first(where: { $0.id == .attention })?.title == nil, "只移除需关注标题，记录仍保留")
-            t.equal(groups.compactMap(\.title), ["已验证可用", "已禁用探测", "待验证", "额度耗尽", "探测失败"],
-                    "可用、待验证、禁用、额度耗尽和失败标题均保留")
+                    "各状态保持独立分组")
+            t.equal(groups.first(where: { $0.id == .attention })?.title, "部分通过 / 异常", "异常记录有明确的所属标题")
+            t.equal(groups.map(\.title), ["已验证可用", "部分通过 / 异常", "已禁用探测", "待验证", "额度耗尽", "探测失败"],
+                    "每个分组都有可辨认的状态标题")
             let displayed = groups.flatMap(\.entries)
             t.equal(Set(displayed.map(\.id)), Set(expected), "默认分组完整覆盖所有未删除记录")
             t.equal(displayed.count, expected.count, "跨分组不重复显示")
@@ -228,7 +228,7 @@ enum HistoryTests {
             t.equal(groups.first(where: { $0.id == .dead })?.entries.map(\.id), [dead.id],
                     "全红失败记录保留独立组")
             t.equal(sections.displayGroups(for: .quota).map(\.id), [.quota], "筛选仅保留对应分组")
-            t.expect(sections.displayGroups(for: .attention).first?.title == nil, "异常筛选也不恢复需关注标题")
+            t.equal(sections.displayGroups(for: .attention).first?.title, "部分通过 / 异常", "筛选与完整列表使用同一标题")
             t.equal(HistorySections(records, query: "list-dead").displayGroups().map(\.id), [.dead],
                     "搜索在各组生效且不生成空组")
             t.expect(HistorySections([]).displayGroups().isEmpty, "空列表不生成分组标题")

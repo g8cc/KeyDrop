@@ -1543,7 +1543,7 @@ struct HelpView: View {
                     }
                     section("健康探测与清理", icon: "heart") {
                         item("每条 provider 可独立禁用探测；站方禁止探测时请在导入前取消「允许探测」，或用行内暂停按钮。关闭后不会获取模型列表或进行真伪鉴定")
-                        item("Provider 默认按最近导入排序；导入完成后自动清空旧筛选并定位记录，搜索框旁可按状态筛选")
+                        item("Provider 按可用性分组，组内最近导入在前；导入完成后自动展开所属分组并定位记录，搜索框旁的 ⓘ 可查看分类说明")
                         item("每小时自动探测。所选模型及适用的 CPA 链路通过后才标记为「已验证可用」；具体状态显示在每条记录内")
                         item("行内 ↻ 是可用性重测；认证章是真伪鉴定，只评估模型能力。上游与 CPA 分别计数，待验证表示尚缺少完整实测证据")
                         item("监控格从左到右记录历史，右侧最新。历史红格保留，当前状态按最新实测判断")
@@ -1834,27 +1834,49 @@ private final class PlaceholderTextView: NSTextView {
     }
 }
 
-/// 每个惰性项只对应一个标题、分隔线或 Provider，避免跨分组兄弟视图共享滚动定位范围。
+struct ProviderClassificationHelp: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Provider 分类依据").font(.system(size: 13, weight: .semibold))
+            Text(HistorySections.Filter.all.explanation)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            ForEach(HistorySections.Filter.allCases.filter { $0 != .all }, id: \.self) { filter in
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(filter.title).font(.system(size: 11, weight: .semibold))
+                    Text(filter.explanation)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Divider()
+            Text("↻ 可用性重测会更新分类；真伪鉴定只评估模型能力。历史色块从左到右排列，最右侧为最近一次。")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(16)
+        .frame(width: 360, alignment: .leading)
+    }
+}
+
+/// 每个惰性项只对应一个标题或 Provider，避免跨分组兄弟视图共享滚动定位范围。
 private enum HistoryListItem: Identifiable {
     case header(HistorySections.DisplayGroup)
-    case separator(HistorySections.Filter)
     case entry(HistoryEntry)
 
     enum ID: Hashable {
-        case header(HistorySections.Filter), separator(HistorySections.Filter), entry(String)
+        case header(HistorySections.Filter), entry(String)
     }
     var id: ID {
         switch self {
         case .header(let group): return .header(group.id)
-        case .separator(let filter): return .separator(filter)
         case .entry(let entry): return .entry(entry.id)
         }
     }
-    static func items(in page: HistoryPagination.Page, groupCount: Int) -> [HistoryListItem] {
+    static func items(in page: HistoryPagination.Page) -> [HistoryListItem] {
         page.groups.flatMap { group -> [HistoryListItem] in
-            var items: [HistoryListItem] = []
-            if group.source.title != nil { items.append(.header(group.source)) }
-            else if groupCount > 1 { items.append(.separator(group.id)) }
+            var items: [HistoryListItem] = [.header(group.source)]
             items.append(contentsOf: group.entries.map { .entry($0) })
             return items
         }
@@ -1868,6 +1890,7 @@ struct PanelView: View {
     var startServicesOnAppear = true
     @State private var showStatusDetail = false
     @State private var showBulkDeleteConfirm = false
+    @State private var showHistoryClassificationHelp = false
     @State private var pendingDeletionIDs: [String] = []
     @State private var collapsedHistoryGroups: Set<HistorySections.Filter> = [.quota, .dead]
     @State private var historyPagination = HistoryPagination()
@@ -2410,8 +2433,10 @@ struct PanelView: View {
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                Text("\(group.title ?? "") · \(group.entries.count)").fontWeight(.semibold)
+                Text("\(group.title) · \(group.entries.count)").fontWeight(.semibold)
                 Spacer()
+                if group.id == .attention { Text("具体原因见行内").foregroundStyle(.secondary) }
+                if group.id == .unverified { Text("缺少完整实测证据").foregroundStyle(.secondary) }
                 if group.id == .quota { Text("充值后可刷新重试").foregroundStyle(.secondary) }
                 if group.id == .dead { Text("最近探测失败，可刷新重试").foregroundStyle(.secondary) }
             }
@@ -2420,6 +2445,7 @@ struct PanelView: View {
             .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
         }
         .buttonStyle(.borderless)
+        .help(group.id.explanation)
         .disabled(!state.historyQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || state.historyFilter != .all)
         .accessibilityIdentifier("provider-group-" + group.id.rawValue)
         .padding(.top, 6)
@@ -2434,7 +2460,7 @@ struct PanelView: View {
         let filtered = searching || state.historyFilter != .all
         let collapsed: Set<HistorySections.Filter> = filtered ? [] : collapsedHistoryGroups
         let page = historyPagination.page(in: groups, collapsed: collapsed)
-        let items = HistoryListItem.items(in: page, groupCount: groups.count)
+        let items = HistoryListItem.items(in: page)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 HStack(spacing: 5) {
@@ -2468,9 +2494,22 @@ struct PanelView: View {
                 }
                 .labelsHidden()
                 .frame(width: 170)
-                .help("默认显示全部 Provider；筛选只改变显示，不改变真实验证状态")
+                .help(state.historyFilter.explanation)
                 .accessibilityLabel("Provider 状态筛选")
                 .accessibilityIdentifier("provider-filter")
+                Button {
+                    showHistoryClassificationHelp.toggle()
+                } label: {
+                    Image(systemName: "info.circle")
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help("查看各分类的含义与判定依据")
+                .accessibilityLabel("Provider 分类说明")
+                .accessibilityIdentifier("provider-classification-help")
+                .popover(isPresented: $showHistoryClassificationHelp) {
+                    ProviderClassificationHelp()
+                }
             }
             HStack(spacing: 8) {
                 Text(filtered ? "显示 \(rows.count) / 共 \(sections.totalCount) 个" : "共 \(sections.totalCount) 个 · 已验证可用 \(sections.okCount) 个")
@@ -2501,7 +2540,7 @@ struct PanelView: View {
             .font(.system(size: 10.5))
             .foregroundStyle(.secondary)
             StatusLegend(showUptimeNote: false)
-            Text("状态见每条记录；色块为历史探测结果，最右侧为最近一次。")
+            Text("按可用性实测分组；真伪鉴定只评估模型能力。色块为历史结果。")
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
             Divider().opacity(0.3)
@@ -2531,8 +2570,6 @@ struct PanelView: View {
                                         historyPagination.reveal(first.id, in: groups, collapsed: collapsedHistoryGroups)
                                     }
                                 }
-                            case .separator:
-                                Divider().opacity(0.3).padding(.vertical, 6)
                             case .entry(let entry):
                                 historyRow(entry)
                                     .background {

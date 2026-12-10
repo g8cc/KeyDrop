@@ -60,14 +60,13 @@ public struct HistoryPagination {
 
     public func page(in groups: [HistorySections.DisplayGroup],
                      collapsed: Set<HistorySections.Filter> = []) -> Page {
-        let total = groups.filter { $0.title == nil || !collapsed.contains($0.id) }
+        let total = groups.filter { !collapsed.contains($0.id) }
             .reduce(0) { $0 + $1.entries.count }
         var remaining = cursor.limit
         var displayed: [Group] = []
         var visible = 0
         for (index, group) in groups.enumerated() {
-            let collapsedGroup = group.title != nil && collapsed.contains(group.id)
-            if collapsedGroup {
+            if collapsed.contains(group.id) {
                 displayed.append(Group(source: group, entries: []))
                 continue
             }
@@ -78,9 +77,7 @@ public struct HistoryPagination {
             let regularIDs = Set(regular.map(\.id))
             let pinned = group.entries.filter { pinnedIDs.contains($0.id) && !regularIDs.contains($0.id) }
             let entries = regular + pinned
-            if !entries.isEmpty || group.title != nil {
-                displayed.append(Group(source: group, entries: entries))
-            }
+            displayed.append(Group(source: group, entries: entries))
             visible += entries.count
             remaining -= regular.count
             if regular.count < group.entries.count && remaining == 0 && pinned.isEmpty {
@@ -106,7 +103,7 @@ public struct HistoryPagination {
     public mutating func reveal(_ id: String, in groups: [HistorySections.DisplayGroup],
                                 collapsed: Set<HistorySections.Filter> = []) {
         var preceding = 0
-        for group in groups where group.title == nil || !collapsed.contains(group.id) {
+        for group in groups where !collapsed.contains(group.id) {
             if let offset = group.entries.firstIndex(where: { $0.id == id }) {
                 let needed = preceding + offset + 1
                 if needed > cursor.limit {

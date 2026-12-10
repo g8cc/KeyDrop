@@ -129,6 +129,15 @@ MainActor.assumeIsolated {
     state.historyQuery = entries[3].id; pump(0.4)
     check(rowIsVisible(entries[3].id), "跨组搜索能直接看到失败记录")
     state.historyQuery = ""
+    state.historyFilter = .attention; pump(0.4)
+    check(rowIsVisible(entries[2].id), "部分通过筛选显示所属记录及独立分组标题")
+    capture("panel-partial-filter")
+    window.setContentSize(NSSize(width: 600, height: 520)); pump()
+    capture("panel-partial-filter-600")
+    state.historyFilter = .unverified; pump(0.4)
+    check(rowIsVisible(entries[1].id), "待验证筛选保留记录并显示缺少实测证据的说明")
+    capture("panel-unverified-filter-600")
+    window.setContentSize(NSSize(width: 800, height: 720)); pump()
     state.historyFilter = .dead; pump()
     capture("panel-failed-filter")
     window.setContentSize(NSSize(width: 600, height: 520)); pump()
@@ -225,6 +234,21 @@ MainActor.assumeIsolated {
     capture("panel-pagination-returned")
     check(!window.isVisible, "分页验收始终保持离屏，不影响当前窗口")
     window.orderOut(nil)
+
+    let helpHost = NSHostingView(rootView: ProviderClassificationHelp().environment(\.colorScheme, .light))
+    let helpSize = helpHost.fittingSize
+    check(helpSize.width <= 360 && helpSize.height > 0 && helpSize.height <= 600,
+          "分类说明在 360pt 弹窗内完整排版且高度不超过 600pt")
+    helpHost.frame = NSRect(origin: .zero, size: helpSize)
+    let helpWindow = NSWindow(contentRect: helpHost.frame, styleMask: .borderless, backing: .buffered, defer: false)
+    helpWindow.contentView = helpHost
+    helpHost.layoutSubtreeIfNeeded()
+    if let bitmap = helpHost.bitmapImageRepForCachingDisplay(in: helpHost.bounds) {
+        helpHost.cacheDisplay(in: helpHost.bounds, to: bitmap)
+        try! bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: output + "/provider-classification-help.png"))
+    }
+    check(!helpWindow.isVisible, "分类说明验收保持离屏，不启动探测或弹出用户窗口")
+    helpWindow.orderOut(nil)
 }
 print("Panel 布局回归: \(failures) 失败；截图: \(output)")
 exit(failures == 0 ? 0 : 1)

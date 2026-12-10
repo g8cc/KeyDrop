@@ -62,7 +62,7 @@ enum HistoryPaginationTests {
             t.equal(page.groups.filter { $0.id == .quota || $0.id == .dead }.count, 2, "折叠组标题仍保留")
             t.expect(page.groups.filter { collapsed.contains($0.id) }.allSatisfy { $0.entries.isEmpty }, "折叠组不占渲染预算")
             t.equal(page.totalCount, 31, "折叠组不阻止其余可见记录分页")
-            t.equal(page.groups.first(where: { $0.id == .attention })?.source.title, nil, "分页不恢复需关注标题")
+            t.equal(page.groups.first(where: { $0.id == .attention })?.source.title, "部分通过 / 异常", "分页保留异常组标题")
             var expanded = collapsed; expanded.remove(.dead)
             pagination.reveal("dead-5", in: groups, collapsed: expanded)
             t.expect(pagination.page(in: groups, collapsed: expanded).groups.flatMap(\.entries).contains { $0.id == "dead-5" },
@@ -78,6 +78,32 @@ enum HistoryPaginationTests {
             let before = pagination.cursor
             pagination.reveal("missing", in: groups)
             t.equal(pagination.cursor, before, "不存在的定位目标不扩充分页")
+        }
+        h.runSuite("HistoryPagination.collapsed partial group preserves paging and reveal") { t in
+            var partial = fixture(3, prefix: "partial-collapse")
+            for i in partial.indices {
+                partial[i].models = ["fixture-model", "fixture-failed"]
+                partial[i].modelProbeLog?["fixture-failed"] = [ProbePoint(t: 10, ms: nil, ok: false)]
+            }
+            let records = fixture(2) + partial + fixture(4, health: "reachable", prefix: "pending-collapse")
+            let groups = HistorySections(records).displayGroups()
+            let collapsed: Set<HistorySections.Filter> = [.attention]
+            var pagination = HistoryPagination(pageSize: 2)
+            let first = pagination.page(in: groups, collapsed: collapsed)
+            t.equal(first.totalCount, 6, "折叠异常组的记录不占分页预算")
+            t.expect(first.groups.first(where: { $0.id == .attention })?.entries.isEmpty == true,
+                     "折叠后保留标题并隐藏组内记录")
+            t.equal(first.groups.first(where: { $0.id == .attention })?.source.entries.count, 3,
+                    "标题数量仍保留完整分组计数")
+            pagination.reveal("pending-collapse-3", in: groups, collapsed: collapsed)
+            t.equal(pagination.cursor.limit, 6, "定位下一组时跳过折叠异常组")
+            let page = pagination.page(in: groups, collapsed: collapsed)
+            t.expect(page.groups.flatMap(\.entries).contains { $0.id == "pending-collapse-3" }, "后续组末条记录可定位")
+            t.expect(!page.groups.flatMap(\.entries).contains { $0.id.hasPrefix("partial-collapse") }, "定位其他组不会展开异常组")
+            pagination.reveal("partial-collapse-2", in: groups)
+            let expanded = pagination.page(in: groups)
+            t.expect(expanded.groups.flatMap(\.entries).contains { $0.id == "partial-collapse-2" }, "展开后可定位异常组记录")
+            t.equal(expanded.totalCount, 9, "展开后恢复完整计数")
         }
         h.runSuite("HistoryPagination.pinned status changes remain visible") { t in
             func available(_ id: String, _ ts: TimeInterval) -> HistoryEntry {
