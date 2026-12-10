@@ -540,14 +540,6 @@ public enum APITester {
             let data = o.data
             let body = String(data: data ?? Data(), encoding: .utf8) ?? ""
             let isJSON = isJSONBody(body)
-            var models: [String] = []
-            if status == 200, isJSON,
-               let obj = try? JSONSerialization.jsonObject(with: data ?? Data()) as? [String: Any],
-               let arr = obj["data"] as? [[String: Any]] {
-                for m in arr {
-                    if let id = m["id"] as? String, !id.isEmpty { models.append(id) }
-                }
-            }
 
             // 401/403 需区分「认证失败」与「CF 盾拦截」:盾页是 HTML(如 Cloudflare 挑战页),
             // key 本身可能有效、经代理可达;误标 authFailed 会短路后续代理补测(真实事故:某中转站多代理链)
@@ -563,6 +555,20 @@ public enum APITester {
                     lastErr = "GET \(ep) → 200 但非 JSON(疑似前端兜底页)"
                     continue
                 }
+                // Media-only configurations have no chat request to disprove a
+                // false catalog success. Require a real data[].id catalog before
+                // treating 200 as evidence; error JSON and malformed JSON are not.
+                guard let obj = try? JSONSerialization.jsonObject(with: data ?? Data()) as? [String: Any],
+                      obj["error"] == nil || obj["error"] is NSNull,
+                      let rows = obj["data"] as? [[String: Any]],
+                      rows.allSatisfy({ row in
+                          guard let id = row["id"] as? String else { return false }
+                          return !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                      }) else {
+                    lastErr = "GET \(ep) → 200 但不是有效模型目录(data[].id)"
+                    continue
+                }
+                let models = rows.compactMap { $0["id"] as? String }
                 return probeChatModels(models, catalogDetail: "GET \(ep) → 200", catalogClientRestricted: clientPolicyRestricted)
             }
             if status == 0 { sawTransient = true }

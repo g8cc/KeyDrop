@@ -86,10 +86,12 @@ final class MockHTTPServer {
     ]
     let mode: Mode
     private let chatResponse: String?
+    private let catalogResponses: [String: String]
 
-    init(mode: Mode = .openAI, proxy: Bool = false, chatResponse: String? = nil) throws {
+    init(mode: Mode = .openAI, proxy: Bool = false, chatResponse: String? = nil, catalogResponses: [String: String] = [:]) throws {
         self.mode = mode
         self.chatResponse = chatResponse
+        self.catalogResponses = catalogResponses
         listener = try TCPServer()
         Thread.detachNewThread { [weak self] in
             self?.serveLoop()
@@ -118,6 +120,10 @@ final class MockHTTPServer {
         mgmtLock.unlock()
         if mode == .disconnectedCatalog {
             client.close()
+            return
+        }
+        if method == "GET", let response = catalogResponses[target] {
+            respond(client, 200, "OK", response)
             return
         }
         if method == "POST", let chatResponse {
@@ -977,6 +983,65 @@ enum APITesterTests {
             t.equal(APITester.chatProbeOrder(models), [], "全专用目录不退化为 test 占位请求")
             t.equal(APITester.configuredProbeOrder(models, preferred: models[0], modelProbeTimes: nil), [],
                     "专用模型不能通过 preferred 绕过筛选")
+        }
+
+        h.runSuite("APITester.specialized invalid catalog bodies are rejected") { t in
+            let models = ["Xing-Video2.1", "xing-audio3.0"]
+            let invalidBodies = [
+                #"{"error":{"message":"upstream failed"}}"#,
+                #"{"data":[],"error":{"message":"upstream failed"}}"#,
+                #"{}"#,
+                #"[]"#,
+                #"{"data":null}"#,
+                #"{"data":{}}"#,
+                #"{"data":[{"name":"Xing-Video2.1"}]}"#,
+                #"{"data":[{"id":42}]}"#,
+                #"{"data":[{"id":""}]}"#,
+                #"{"data":[{"id":"  "}]}"#,
+                #"{"data":["Xing-Video2.1"]}"#,
+                #"{"data":["#
+            ]
+            for (index, body) in invalidBodies.enumerated() {
+                for pool in [nil, Optional(models)] {
+                    let server = try MockHTTPServer(mode: .notFound, catalogResponses: ["/v1/models": body])
+                    let result = APITester.test(url: "http://127.0.0.1:\(server.port)/v1", key: "sk-invalid-catalog-\(index)", timeout: 2,
+                                                preferredModel: models[0], probePool: pool)
+                    t.expect(!result.ok && !result.reachabilityOnly, "错误或畸形目录不能成为成功证据: \(body)")
+                    t.expect(result.models.isEmpty && result.modelProbePoints(at: 1).isEmpty, "错误目录不产生模型或探测点")
+                    t.expect(!result.authFailed && !result.transientFailure, "无认证或网络证据时不伪造失败原因")
+                    t.equal(server.totalRequestCount, 1, "专用模型不能改用文本接口补测")
+                    t.contains(result.detail, "模型目录", "明确说明目录失败")
+                }
+            }
+        }
+
+        h.runSuite("APITester.specialized catalog parsing boundaries") { t in
+            for body in [#"{"data":[]}"#, #"{"data":[{"id":"Xing-Video2.1"}],"error":null}"#] {
+                let server = try MockHTTPServer(mode: .notFound, catalogResponses: ["/v1/models": body])
+                let result = APITester.test(url: "http://127.0.0.1:\(server.port)/v1", key: "sk-valid-media-catalog", timeout: 2,
+                                            preferredModel: "Xing-Video2.1", probePool: ["Xing-Video2.1"])
+                t.expect(result.ok && result.reachabilityOnly, "有效目录允许保留专用模型，但不证明模型可用")
+                t.equal(server.totalRequestCount, 1, "空目录和专用目录都不发送文本请求")
+                t.expect(result.modelProbePoints(at: 1).isEmpty, "仅目录可达没有模型采样")
+            }
+            let fallback = try MockHTTPServer(mode: .notFound, catalogResponses: [
+                "/models": #"{"error":{"message":"wrong route"}}"#,
+                "/v1/models": #"{"data":[{"id":"Xing-Video2.1"}]}"#
+            ])
+            let fallbackResult = APITester.test(url: "http://127.0.0.1:\(fallback.port)", key: "sk-catalog-route-fallback", timeout: 2,
+                                                preferredModel: "Xing-Video2.1", probePool: ["Xing-Video2.1"])
+            t.expect(fallbackResult.ok && fallbackResult.reachabilityOnly, "错误目录响应不阻止后续候选路径")
+            t.equal(fallbackResult.models, ["Xing-Video2.1"], "仅使用真实目录里的模型")
+            t.equal(fallback.totalRequestCount, 2, "继续验证第二个目录候选")
+
+            let chat = try MockHTTPServer(mode: .modalityCatalog, catalogResponses: [
+                "/v1/models": #"{"error":{"message":"catalog unavailable"}}"#
+            ])
+            let chatResult = APITester.test(url: "http://127.0.0.1:\(chat.port)/v1", key: "sk-invalid-catalog-valid-chat", timeout: 2,
+                                            preferredModel: "xing4.1-preview", probePool: ["xing4.1-preview", "Xing-Video2.1"])
+            t.expect(chatResult.ok && !chatResult.reachabilityOnly, "目录失败仍可用真实聊天响应验证已配置文本模型")
+            t.equal(chatResult.workingModels, ["xing4.1-preview"], "成功来自实际文本模型")
+            t.equal(chat.chatModelsRequested(), ["xing4.1-preview"], "仍跳过专用模型")
         }
 
         h.runSuite("APITester.catalog is not chat evidence") { t in

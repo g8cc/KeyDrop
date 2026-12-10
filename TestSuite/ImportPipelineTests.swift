@@ -79,6 +79,44 @@ enum ImportPipelineTests {
             t.expect(!saved.healthColor.ok && saved.modelProbeLog?.isEmpty != false, "没有实际模态验证就不显示通过")
         }
 
+        h.runSuite("导入管线.specialized invalid catalog 不写入或保留成功状态") { t in
+            let (env, core) = makeEnv("pipe-invalid-media-catalog")
+            defer { env.cleanup() }
+            let server = try MockHTTPServer(mode: .notFound, catalogResponses: [
+                "/v1/models": #"{"error":{"message":"upstream failed"}}"#
+            ])
+            let raw = "http://127.0.0.1:\(server.port)/v1\nsk-invalid-media-catalog-fixture"
+            let models = ["Xing-Video2.1", "xing-audio3.0"]
+            let historyIDs = core.history.snapshot().map(\.id)
+            do {
+                _ = try core.add(raw: raw, ccOverride: true, grokOverride: false, cpaOverride: false,
+                                 dshOverride: false, magpieOverride: false, models: models)
+                t.expect(false, "错误目录响应不能通过默认导入验证")
+            } catch {
+                t.contains(error.localizedDescription, "模型目录", "导入失败说明目录问题")
+            }
+            t.expect(core.history.snapshot().map(\.id) == historyIDs && !env.fileExists("home/history.json"),
+                     "失败验证不新增账本记录或生成账本文件")
+            t.equal(try db(env).scalar("SELECT count(*) FROM providers"), "0", "失败验证不写入 cc-switch")
+            t.expect(!env.fileExists("opencode.json"), "失败验证不写入 OpenCode")
+
+            let imported = try core.add(raw: raw, ccOverride: true, grokOverride: false, cpaOverride: false,
+                                        dshOverride: false, magpieOverride: false, models: models, force: true)
+            t.expect(imported.ok, "显式跳过验证仍可保留配置")
+            do {
+                _ = try core.refreshModels(entryIDPrefix: imported.entry.id)
+                t.expect(false, "手动重测不能把错误目录标为网关可达")
+            } catch {
+                t.contains(error.localizedDescription, "模型目录", "重测保留真实失败原因")
+            }
+            let saved = core.history.find(idPrefix: imported.entry.id)!
+            t.equal(saved.configuredModels, models, "重测失败不丢失已配置的专用模型")
+            t.expect(!saved.healthColor.ok && saved.health != "reachable", "错误目录不留下成功或网关可达状态")
+            t.expect(saved.modelProbeLog?.isEmpty != false, "未发送专用请求不制造模型红点")
+            t.equal(server.countRequests("/v1/chat/completions") + server.countRequests("/v1/messages") + server.countRequests("/v1/responses"), 0,
+                    "导入和重测都不对专用模型发送文本请求")
+        }
+
         h.runSuite("导入管线.编辑专用模型不伪造可达状态") { t in
             let (env, core) = makeEnv("pipe-media-edit")
             defer { env.cleanup() }
