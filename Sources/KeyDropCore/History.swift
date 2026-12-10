@@ -294,7 +294,10 @@ public struct HistoryEntry: Codable {
     }
 
     private func latestCurrentProbe(for model: String, scope: String) -> ProbePoint? {
-        guard let point = modelProbeLog?[model]?.max(by: { $0.t < $1.t }),
+        // Older versions sent specialized models to text endpoints. Preserve the
+        // logs for auditing, but that evidence cannot certify their actual modality.
+        guard !Core.isNonChatModel(model),
+              let point = modelProbeLog?[model]?.max(by: { $0.t < $1.t }),
               point.configurationID == scope ||
                 (point.configurationID == nil && legacyProbeInvalidated != true) else { return nil }
         return point
@@ -311,7 +314,9 @@ public struct HistoryEntry: Codable {
     }
 
     public var upstreamModelStatusLabel: String {
-        upstreamModelStatus.label(for: targets.contains("cpa") ? "上游模型" : "模型")
+        let label = upstreamModelStatus.label(for: targets.contains("cpa") ? "上游模型" : "模型")
+        let specializedCount = configuredModels.filter(Core.isNonChatModel).count
+        return specializedCount > 0 ? label + " · \(specializedCount) 个专用模型需对应接口验证" : label
     }
 
     public var cpaModelStatus: ModelStatus {
@@ -352,7 +357,7 @@ public struct HistoryEntry: Codable {
     /// 模型级 uptime:模型名 → 百分比(只含有采集数据的模型)
     public var modelUptimes: [String: Int] {
         var out: [String: Int] = [:]
-        for (m, log) in modelProbeLog ?? [:] where !log.isEmpty {
+        for (m, log) in modelProbeLog ?? [:] where !log.isEmpty && !Core.isNonChatModel(m) {
             let ok = log.filter { $0.ok && $0.cpa != false }.count
             out[m] = Int((Double(ok) / Double(log.count) * 100).rounded())
         }

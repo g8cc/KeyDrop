@@ -29,6 +29,84 @@ enum ImportPipelineTests {
 
     static func run(_ h: Harness) {
 
+        h.runSuite("导入管线.专用模态模型保留并跳过文本验证") { t in
+            let (env, core) = makeEnv("pipe-modalities")
+            defer { env.cleanup() }
+            let server = try MockHTTPServer(mode: .modalityCatalog)
+            let url = "http://127.0.0.1:\(server.port)/v1"
+            let selected = ["Xing-Video2.1", "xing-audio3.0", "xing-image2.0", "stepaudio-2.5-tts", "xing4.1-preview", "xing-vl2.0"]
+            let result = try core.add(raw: "\(url)\nsk-modality-import-fixture", ccOverride: true,
+                                      grokOverride: false, cpaOverride: false, dshOverride: false,
+                                      magpieOverride: false) { _ in selected }
+            t.expect(result.ok, "混合模态正常导入")
+            t.equal(result.entry.configuredModels, selected, "保留所有选中的模型及原始 ID")
+            t.equal(Set(server.chatModelsRequested()), Set(["xing4.1-preview", "xing-vl2.0"]),
+                    "导入仅验证文本与视觉对话模型")
+            t.contains(result.lines.joined(separator: "\n"), "需对应接口验证", "明确说明专用模型尚未验证")
+            var saved = core.history.find(idPrefix: result.entry.id)!
+            t.equal(Set(saved.modelProbeLog?.keys.map { $0 } ?? []), Set(["xing4.1-preview", "xing-vl2.0"]),
+                    "未发送的专用模型没有红点或绿点")
+            let config = try JSONSerialization.jsonObject(with: Data(env.read("opencode.json").utf8)) as! [String: Any]
+            let active = config["model"] as? String ?? ""
+            t.expect(active.hasSuffix("/xing4.1-preview"), "默认对话模型不落在排在首位的视频模型上")
+            let beforeEdit = server.chatModelsRequested().count
+            _ = try core.editEntry(entryIDPrefix: saved.id, models: selected)
+            let editedRequests = Array(server.chatModelsRequested().dropFirst(beforeEdit))
+            t.equal(Set(editedRequests), Set(["xing4.1-preview", "xing-vl2.0"]), "编辑验证同样跳过专用模型")
+            _ = try core.refreshModels(entryIDPrefix: saved.id) { _ in selected }
+            let done = DispatchSemaphore(value: 0)
+            core.scanHealth(staleAfter: 0) { _ in done.signal() }
+            t.expect(done.wait(timeout: .now() + 10) == .success, "监控正常结束")
+            t.expect(server.chatModelsRequested().allSatisfy { ["xing4.1-preview", "xing-vl2.0"].contains($0) },
+                     "刷新和监控不会再次发送专用模型的文本请求")
+            saved = core.history.find(idPrefix: saved.id)!
+            t.equal(saved.configuredModels, selected, "重测后仍保留完整模型列表")
+            t.expect(selected.prefix(4).allSatisfy { saved.modelProbeLog?[$0] == nil }, "专用模型保持待对应接口验证")
+        }
+
+        h.runSuite("导入管线.只导入专用模态不冒充文本可用") { t in
+            let (env, core) = makeEnv("pipe-media-only")
+            defer { env.cleanup() }
+            let server = try MockHTTPServer(mode: .modalityCatalog)
+            let models = ["Xing-Video2.1", "xing-audio3.0", "xing-image2.0"]
+            let result = try core.add(raw: "http://127.0.0.1:\(server.port)/v1\nsk-media-import-fixture",
+                                      ccOverride: true, grokOverride: false, cpaOverride: false,
+                                      dshOverride: false, magpieOverride: false, models: models)
+            t.expect(result.ok, "有模型目录时可保留专用模型的配置")
+            t.equal(result.entry.configuredModels, models, "不丢弃专用模型")
+            t.expect(server.chatModelsRequested().isEmpty, "显式专用模型不触发站点其他模型的探测")
+            let saved = core.history.find(idPrefix: result.entry.id)!
+            t.expect(!saved.healthColor.ok && saved.modelProbeLog?.isEmpty != false, "没有实际模态验证就不显示通过")
+        }
+
+        h.runSuite("导入管线.编辑专用模型不伪造可达状态") { t in
+            let (env, core) = makeEnv("pipe-media-edit")
+            defer { env.cleanup() }
+            let server = try MockHTTPServer(mode: .modalityCatalog)
+            for verify in [true, false] {
+                let imported = try core.add(raw: "http://127.0.0.1:\(server.port)/v1\nsk-media-edit-\(verify)-fixture",
+                                             ccOverride: true, grokOverride: false, cpaOverride: false,
+                                             dshOverride: false, magpieOverride: false,
+                                             models: ["xing4.1-preview"], force: true)
+                guard imported.ok, var entry = core.history.find(idPrefix: imported.entry.id) else {
+                    t.expect(false, "编辑前导入必须成功: " + imported.lines.joined(separator: " | "))
+                    continue
+                }
+                entry.health = "dead"
+                entry.healthDetail = "HTTP 401（认证失败）"
+                entry.healthAt = 1
+                try core.history.update(entry)
+                let requestsBeforeEdit = server.totalRequestCount
+                let detail = try core.editEntry(entryIDPrefix: entry.id, models: ["Xing-Video2.1"], verify: verify)
+                let saved = core.history.find(idPrefix: entry.id)!
+                t.equal(saved.configuredModels, ["Xing-Video2.1"], "专用模型配置仍正常保存")
+                t.equal(server.totalRequestCount, requestsBeforeEdit, "编辑专用模型不执行文本验证")
+                t.equal(saved.health, "dead", "没有实际请求不能把认证失败改成网关可达")
+                t.equal(saved.healthAt, 1, "未探测不能更新时间戳")
+                t.contains(detail, "需对应接口验证", "提示专用模型尚未验证")
+            }
+        }
+
         h.runSuite("导入管线.取消慢请求") { t in
             for multi in [false, true] {
                 let (env, core) = makeEnv("pipe-cancel-network-\(multi)")

@@ -110,6 +110,7 @@ final class ScrollSampler: NSObject {
     var failed = false
     var measurementValid = false
     var startupTimer: Timer?
+    var readinessTimer: Timer?
     let signposter = OSSignposter(subsystem: "com.keydrop.scrollbenchmark", category: "VisibleScroll")
     let signpostsEnabled: Bool
     var phaseSignpost: OSSignpostIntervalState?
@@ -130,6 +131,11 @@ final class ScrollSampler: NSObject {
         link.add(to: .main, forMode: .common)
         startupTimer = Timer.scheduledTimer(withTimeInterval: seconds * 5 + 60, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.finish(error: "显示回调超时，不能把未发生的滚动视为通过") }
+        }
+        readinessTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                if !DisplayReadiness.current().ready { self?.finish(error: "采样中途显示环境失效") }
+            }
         }
         print("Visible scroll pid=\(ProcessInfo.processInfo.processIdentifier), providers=\(providerCount), target=\(expectedFPS)Hz")
     }
@@ -167,9 +173,7 @@ final class ScrollSampler: NSObject {
             // 连续到达当前页尾，直到所有分页已加载；小幅往返保留实际滚动样本。
             desiredY = extent * (Int(elapsed / 0.15).isMultiple(of: 2) ? 1 : 0.98)
         } else {
-            let progress = elapsed / seconds
-            let fraction = progress < 0.5 ? progress * 2 : (1 - progress) * 2
-            desiredY = extent * CGFloat(fraction)
+            desiredY = extent * CGFloat(thumbSweepFraction(elapsed: elapsed, duration: seconds))
         }
         if phase == "wheel" {
             let delta = Int32((scroll.contentView.bounds.minY - desiredY).rounded())
@@ -247,7 +251,7 @@ final class ScrollSampler: NSObject {
 
     func finish(error: String? = nil) {
         guard displayLink != nil else { return }
-        displayLink?.invalidate(); displayLink = nil; startupTimer?.invalidate()
+        displayLink?.invalidate(); displayLink = nil; startupTimer?.invalidate(); readinessTimer?.invalidate()
         if let phaseSignpost { signposter.endInterval("BenchmarkPhase", phaseSignpost); self.phaseSignpost = nil }
         if let error { print("ERROR: \(error)"); failed = true }
         let frameBudget = 1000.0 / Double(expectedFPS)

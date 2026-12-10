@@ -14,6 +14,7 @@ final class MockHTTPServer {
         case catalogOnly
         case openAI    // 200 {"data":[{id}]}
         case notFound  // 404 空
+        case disconnectedCatalog // 无 HTTP 响应的网络层失败
         case gateway404 // GET 全 404;POST /chat/completions → 404 + JSON error(网关可达,模型校验)
         case balanceOK    // /models 200 + /auth/key limit>usage(有余额)
         case balanceZero  // /models 200 + /auth/key usage>=limit(无余额)
@@ -26,6 +27,7 @@ final class MockHTTPServer {
         case chatOK      // /models → 200 空列表;POST chat → 200(网关无模型列表但 chat 可用)
         case claudeModels // /models → 200,纯 claude 系(测 codex→claude 反向迁移)
         case nonChatModels // /models → 200,图生在前 + chat 家族在后(测激活模型不落图生)
+        case modalityCatalog, specializedCatalog // mixed or media-only catalogs; record which IDs were sent to chat
         case dottedModels // /models → 200,7 个 stepfun 式模型(5 个含点、会被 looksLikeModel 域名规则误杀)
         case selectiveAuth // Authorization 含 invalid 的 key 返回 401,其余正常
         case selectiveModelQuota // /models 返回 4 模型(1 个 *-free + 3 限流);chat 仅 free 模型 200,其余 429 quota
@@ -42,6 +44,11 @@ final class MockHTTPServer {
     // cpaMgmt 状态:跨线程访问,统一走锁
     let mgmtLock = NSLock()
     private var requestCounts: [String: Int] = [:]
+    private var observedChatModels: [String] = []
+    func chatModelsRequested() -> [String] {
+        mgmtLock.lock(); defer { mgmtLock.unlock() }
+        return observedChatModels
+    }
     func countRequests(_ path: String) -> Int {
         mgmtLock.lock(); defer { mgmtLock.unlock() }
         return requestCounts[path] ?? 0
@@ -109,6 +116,10 @@ final class MockHTTPServer {
         mgmtLock.lock()
         requestCounts[target, default: 0] += 1
         mgmtLock.unlock()
+        if mode == .disconnectedCatalog {
+            client.close()
+            return
+        }
         if method == "POST", let chatResponse {
             respond(client, 200, "OK", chatResponse)
             return
@@ -166,7 +177,7 @@ final class MockHTTPServer {
             handleMagpie(client, req, method, target)
             return
         }
-        if [.selectiveModelQuota, .partialCatalog, .modelPermissions].contains(mode), method == "POST", target.contains("/chat/completions"),
+        if [.selectiveModelQuota, .partialCatalog, .modelPermissions, .modalityCatalog, .specializedCatalog].contains(mode), method == "POST", target.contains("/chat/completions"),
            let r = headerOnly.lowercased().range(of: "content-length:"),
            let n = Int(headerOnly.lowercased()[r.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
                 .prefix(while: { $0.isNumber })), n > 0 {
@@ -194,6 +205,12 @@ final class MockHTTPServer {
            let m = re.firstMatch(in: req, range: NSRange(req.startIndex..., in: req)), m.numberOfRanges >= 2,
            let gr = Range(m.range(at: 1), in: req) {
             requestedModel = String(req[gr]).replacingOccurrences(of: "\\/", with: "/")
+        }
+
+        if [.modalityCatalog, .specializedCatalog].contains(mode), method == "POST", target.contains("/chat/completions") {
+            mgmtLock.lock()
+            observedChatModels.append(requestedModel)
+            mgmtLock.unlock()
         }
 
         if mode == .modelPermissions {
@@ -230,7 +247,15 @@ final class MockHTTPServer {
         }
 
         var body = ""
-        if mode == .selectiveModelQuota {
+        if [.modalityCatalog, .specializedCatalog].contains(mode) {
+            if method == "GET", target.hasSuffix("/models") {
+                let media = ["Xing-Video2.1", "xing-audio3.0", "xing-image2.0", "stepaudio-2.5-tts"]
+                let ids = mode == .specializedCatalog ? media : ["xing4.1-preview", "xing-vl2.0"] + media
+                body = "{\"data\":[" + ids.map { "{\"id\":\"\($0)\",\"object\":\"model\"}" }.joined(separator: ",") + "]}"
+            } else if method == "POST", target.contains("/chat/completions") {
+                body = #"{"choices":[{"message":{"role":"assistant","content":"ok"}}]}"#
+            }
+        } else if mode == .selectiveModelQuota {
             if method == "GET", target.hasSuffix("/models") {
                 // 4 个模型:仅 z-ai/glm-5.3-free 可用,composer/grok-4.5/grok-4.6 按模型限流
                 body = "{\"data\":[" + [
@@ -428,7 +453,7 @@ final class MockHTTPServer {
             }
         } else if mode == .unrelatedCLIAuth401 {
             status = "401 Unauthorized"
-        } else if mode == .openAI || mode == .catalogOnly || mode == .balanceOK || mode == .balanceZero || mode == .balanceNoInfo || mode == .quota429 || mode == .chat401 || mode == .manyModels || mode == .chatOK || mode == .claudeModels || mode == .nonChatModels || mode == .dottedModels || mode == .selectiveAuth || mode == .selectiveModelQuota || mode == .partialCatalog && target.hasSuffix("/models") || (mode == .chat524 && target.hasSuffix("/models")) {
+        } else if mode == .openAI || mode == .catalogOnly || mode == .balanceOK || mode == .balanceZero || mode == .balanceNoInfo || mode == .quota429 || mode == .chat401 || mode == .manyModels || mode == .chatOK || mode == .claudeModels || mode == .nonChatModels || mode == .modalityCatalog || mode == .specializedCatalog || mode == .dottedModels || mode == .selectiveAuth || mode == .selectiveModelQuota || mode == .partialCatalog && target.hasSuffix("/models") || (mode == .chat524 && target.hasSuffix("/models")) {
             status = "200 OK"
         } else {
             status = "404 Not Found"
@@ -896,6 +921,64 @@ enum APITesterTests {
                          "有效 JSON、流式内容与推理内容仍通过")
             }
         }
+        h.runSuite("APITester.specialized modalities are not text-chat failures") { t in
+            let server = try MockHTTPServer(mode: .modalityCatalog)
+            let base = "http://127.0.0.1:\(server.port)/v1"
+            let result = APITester.test(url: base, key: "sk-modality-fixture", timeout: 2)
+            t.expect(result.ok && !result.reachabilityOnly, "可用文本/视觉对话模型使 provider 验证通过")
+            t.equal(Set(result.models), Set(["xing4.1-preview", "xing-vl2.0", "Xing-Video2.1", "xing-audio3.0", "xing-image2.0", "stepaudio-2.5-tts"]),
+                    "专用模态模型仍保留在完整目录中")
+            t.equal(Set(server.chatModelsRequested()), Set(["xing4.1-preview", "xing-vl2.0"]),
+                    "文本探测跳过视频/音频/图片生成模型，但保留视觉对话模型")
+
+            let mediaOnly = try MockHTTPServer(mode: .modalityCatalog)
+            let mediaResult = APITester.test(url: "http://127.0.0.1:\(mediaOnly.port)/v1",
+                                             key: "sk-media-only-fixture", timeout: 2,
+                                             preferredModel: "Xing-Video2.1",
+                                             probePool: ["Xing-Video2.1", "xing-audio3.0", "xing-image2.0"])
+            t.expect(mediaResult.ok && mediaResult.reachabilityOnly,
+                     "只选择专用模态时只报告网关可达，不把它误判为 chat 失败")
+            t.equal(mediaOnly.chatModelsRequested(), [], "纯专用模态选择不发送文本聊天请求")
+        }
+
+        h.runSuite("APITester.specialized catalogs never probe placeholder chat models") { t in
+            let models = ["Xing-Video2.1", "xing-audio3.0", "xing-image2.0", "stepaudio-2.5-tts"]
+            for preferred in [nil, Optional(models[0])] {
+                let server = try MockHTTPServer(mode: .specializedCatalog)
+                let result = APITester.test(url: "http://127.0.0.1:\(server.port)/v1",
+                                            key: "sk-specialized-catalog", timeout: 2, preferredModel: preferred)
+                t.expect(result.ok && result.reachabilityOnly, "纯专用模型目录只证明目录可达")
+                t.equal(result.models, models, "未显式选模型也保留完整专用目录")
+                t.expect(result.workingModels.isEmpty && result.failedModels.isEmpty && result.modelProbePoints(at: 1).isEmpty,
+                         "未进行模态验证时不制造通过或失败证据")
+                t.equal(server.totalRequestCount, 1, "目录成功后不回退到 test 或其他文本接口")
+                t.equal(server.chatModelsRequested(), [], "不向纯专用目录发送占位 chat 请求")
+                t.contains(result.detail, "需对应接口验证", "说明模型的真实验证范围")
+            }
+        }
+
+        h.runSuite("APITester.specialized catalog failures retain uncertainty") { t in
+            let models = ["Xing-Video2.1", "xing-audio3.0", "xing-image2.0"]
+            for mode in [MockHTTPServer.Mode.selectiveAuth, .notFound, .disconnectedCatalog] {
+                let server = try MockHTTPServer(mode: mode)
+                let result = APITester.test(url: "http://127.0.0.1:\(server.port)/v1", key: "sk-invalid-modality", timeout: 2,
+                                            preferredModel: models[0], probePool: models)
+                t.expect(!result.ok && result.workingModels.isEmpty, "目录认证失败或不可达时不能报告验证通过")
+                t.equal(result.authFailed, mode == .selectiveAuth, "保留真实认证失败结果")
+                t.expect(!result.reachabilityOnly, "失败的目录不能宣称网关可达")
+                t.equal(result.transientFailure, mode == .disconnectedCatalog, "纯网络失败保留暂时性，HTTP 拒绝不属于暂时性")
+                t.equal(server.countRequests("/v1/chat/completions") + server.countRequests("/v1/responses"), 0,
+                        "专用模型不通过错误的文本协议补测")
+            }
+            let server = try MockHTTPServer(mode: .modalityCatalog)
+            let check = APITester.testModelChat(base: "http://127.0.0.1:\(server.port)/v1", key: "sk-modality-direct", model: models[0])
+            t.expect(!check.ok && server.totalRequestCount == 0, "单模型入口也不误发专用模型的文本请求")
+            t.contains(check.detail, "需对应接口验证", "跳过原因明确可见")
+            t.equal(APITester.chatProbeOrder(models), [], "全专用目录不退化为 test 占位请求")
+            t.equal(APITester.configuredProbeOrder(models, preferred: models[0], modelProbeTimes: nil), [],
+                    "专用模型不能通过 preferred 绕过筛选")
+        }
+
         h.runSuite("APITester.catalog is not chat evidence") { t in
             let server = try MockHTTPServer(mode: .catalogOnly)
             let base = "http://127.0.0.1:\(server.port)/v1"

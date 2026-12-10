@@ -375,7 +375,7 @@ public enum APITester {
         // 服务端明确应答(HTTP 任意状态)反证网络层可达 → 非暂时性
         var sawTransient = false
         // 目录可选；显式模型应始终用自己的请求验证，不能借用占位模型结果。
-        func probeChatModels(_ models: [String], catalogDetail: String, catalogAuthFailed: Bool = false, catalogClientRestricted: Bool = false) -> APITestResult {
+        func probeChatModels(_ models: [String], catalogDetail: String, catalogAvailable: Bool = true, catalogAuthFailed: Bool = false, catalogClientRestricted: Bool = false) -> APITestResult {
             var lastErr = "无"
             var style = ["anthropic", "responses"].contains(styleHint ?? "") ? styleHint! : "openai"
             // models 200 后补测 chat 端点(用渠道真实模型,伪模型 test 会被网关先以 400 拒绝):
@@ -397,6 +397,17 @@ public enum APITester {
                 probeOrder = chatProbeOrder(models, preferred: preferredModel,
                                             modelProbeTimes: modelProbeTimes,
                                             importedModels: importedModels)
+            }
+            // A catalog lists capabilities; it does not make specialized models
+            // compatible with text-chat probes. Retain their IDs without requests
+            // or fabricated red/green samples. A failed catalog stays a failure.
+            if probeOrder.isEmpty {
+                return APITestResult(ok: catalogAvailable, style: style, models: models,
+                                     detail: "\(catalogDetail)，专用模型需对应接口验证，未执行文本对话探测",
+                                     authFailed: catalogAuthFailed,
+                                     transientFailure: !catalogAvailable && sawTransient && !catalogAuthFailed && !catalogClientRestricted,
+                                     reachabilityOnly: catalogAvailable,
+                                     clientPolicyRestricted: catalogClientRestricted)
             }
             var working: [String] = []
             var quotaModels: [String] = []
@@ -526,8 +537,6 @@ public enum APITester {
 
             let o = NetSync.run(session: s, request: req, timeout: timeout, probe: true)
             let status = NetSync.statusCode(o)
-            // 不可达(DNS/拒连/离线/TLS)→ 备用候选必同败,不再等满第二个超时
-            if status == 0, NetSync.isUnreachable(o) { break }
             let data = o.data
             let body = String(data: data ?? Data(), encoding: .utf8) ?? ""
             let isJSON = isJSONBody(body)
@@ -559,11 +568,13 @@ public enum APITester {
             if status == 0 { sawTransient = true }
             let restrictionNote = clientRestricted ? "（渠道策略限制探测客户端，key 状态未知）" : ""
             lastErr = "GET \(ep) → \(status == 0 ? "超时/无响应" : "HTTP \(status)")\(restrictionNote)"
+            // Record network failure before short-circuiting alternate paths.
+            if status == 0, NetSync.isUnreachable(o) { break }
         }
 
         if probePool?.isEmpty == false || preferredModel?.isEmpty == false {
-            return probeChatModels([], catalogDetail: "模型目录不可用\(authFailed ? "（认证被拒绝）" : "")，使用已配置模型",
-                                   catalogAuthFailed: authFailed, catalogClientRestricted: clientPolicyRestricted)
+            return probeChatModels([], catalogDetail: "模型目录不可用\(authFailed ? "（认证被拒绝）" : "")，使用已配置模型；\(lastErr)",
+                                   catalogAvailable: false, catalogAuthFailed: authFailed, catalogClientRestricted: clientPolicyRestricted)
         }
 
         let anthropic = anthropicTest(base: base, key: key, timeout: timeout, proxy: proxy, clientProfile: clientProfile)
@@ -597,7 +608,7 @@ public enum APITester {
     /// 再次 free/试用字样(免费档最可能通,真实中转站常按模型限额),其余保序;
     /// 上限 4 个 —— 模型少全试不加压,模型多也只花 4 次请求
     public static func chatProbeOrder(_ models: [String], preferred: String? = nil, modelProbeTimes: [String: TimeInterval]? = nil, importedModels: [String]? = nil) -> [String] {
-        let capped = models.isEmpty ? ["test"] : models
+        let capped = models.isEmpty ? ["test"] : models.filter { !Core.isNonChatModel($0) }
         let pref = preferred.map { $0.trimmingCharacters(in: .whitespaces) }.flatMap { $0.isEmpty ? nil : $0 }
         // 导入模型提升优先级:去重、且只保留站点当前列表里仍存在的(站方下架后不再探,
         // 与「站点列表为准」一致);激活模型若同时在导入列表里,它已由 pref 置顶,不重复占槽
@@ -650,9 +661,9 @@ public enum APITester {
     /// 「从未测过 > 最久未测」在勾选范围内轮换,勾得多也不会加压
     public static func configuredProbeOrder(_ pool: [String], preferred: String?, modelProbeTimes: [String: TimeInterval]?) -> [String] {
         var seen = Set<String>()
-        let uniq = pool.filter { seen.insert($0).inserted }
+        let uniq = pool.filter { !Core.isNonChatModel($0) && seen.insert($0).inserted }
         let trimmed = preferred?.trimmingCharacters(in: .whitespaces)
-        let pinned = (trimmed?.isEmpty == false) ? trimmed : nil
+        let pinned = trimmed.flatMap { !$0.isEmpty && !Core.isNonChatModel($0) ? $0 : nil }
         var order: [String] = []
         if let pinned { order.append(pinned) }   // 激活模型即便不在勾选列表里也要测
         let rest = uniq.filter { $0 != pinned }
@@ -1117,6 +1128,9 @@ public enum APITester {
     public static func testModelChat(base: String, key: String, model: String, timeout: TimeInterval = 12, proxy: String? = nil, styleHint: String? = nil) -> (ok: Bool, detail: String, style: String) {
         let styleHint = styleHint ?? Parser.apiStyle(for: base)
         let style = ["anthropic", "responses"].contains(styleHint ?? "") ? styleHint! : "openai"
+        guard !Core.isNonChatModel(model) else {
+            return (false, "专用模型需对应接口验证，未执行文本对话探测", style)
+        }
         let result = chatHealthCheck(base: base, key: key, timeout: timeout, proxy: proxy, model: model,
                                      style: style, stream: false, useCooldown: false, clientProfile: .standard)
         if !result.clientPolicyRestricted {

@@ -658,6 +658,8 @@ enum CoreTests {
             t.expect(Core.isNonChatModel("fal-ai/gpt-image-2"), "image 是 non-chat")
             t.expect(Core.isNonChatModel("text-embedding-3-large"), "embedding 是 non-chat")
             t.expect(Core.isNonChatModel("whisper-1"), "whisper 是 non-chat")
+            t.expect(Core.isNonChatModel("Xing-Video2.1"), "紧贴数字版本的 video 模态模型仍识别为 non-chat")
+            t.expect(Core.isNonChatModel("xing-audio3.0"), "紧贴数字版本的 audio 模态模型仍识别为 non-chat")
             t.expect(!Core.isNonChatModel("deepseek-v4-flash-vision-exp-free"), "vision-capable chat 模型不是 non-chat")
             t.expect(!Core.isNonChatModel("gpt-4o"), "chat 模型不是 non-chat")
 

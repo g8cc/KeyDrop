@@ -43,6 +43,12 @@ func capturePickerOutput(_ body: () -> [String]?) throws -> ([String]?, String) 
     return (result, try String(contentsOfFile: path, encoding: .utf8))
 }
 
+MainActor.assumeIsolated { runProviderRowTests() }
+if CommandLine.arguments.contains("--provider-rows-only") {
+    print("原生行回归: \(failures) 失败")
+    exit(failures == 0 ? 0 : 1)
+}
+
 let failedCPA = ProbePoint(t: Date().timeIntervalSince1970, ms: 120, ok: true, cpa: false)
 let passedUpstream = ProbePoint(t: failedCPA.t, ms: 120, ok: true)
 let compactStrip = CompactMonitorStripView(frame: NSRect(x: 0, y: 0, width: 123, height: 14))

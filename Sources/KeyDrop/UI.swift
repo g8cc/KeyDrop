@@ -1185,7 +1185,7 @@ enum MonitorPresentation {
     }
 }
 
-private struct ProviderTagsEditor: View {
+struct ProviderTagsEditor: View {
     let tags: [String]
     let onUpdate: ([String]) -> Void
     @State private var draft = ""
@@ -1260,70 +1260,8 @@ private struct ProviderTagsEditor: View {
     }
 }
 
+/// 每条 Provider 仅建立一个 SwiftUI 原生桥接，行内控件由 AppKit 直接布局。
 struct HistoryRow: View {
-    /// 单模型监控格条:该模型的采集轨迹;未采集显示浅灰待采格。
-    /// 两种状态都用固定格宽 → 总宽恒定,不随模型名长短/记录数变化(用户反馈:有的宽有的窄)
-    @ViewBuilder
-    private func modelSparkline(_ m: String) -> some View {
-        let log = entry.isDSHOnly ? [] : entry.modelProbeLog?[m] ?? []
-        if log.isEmpty {
-            MonitorSparkline(log: log, slots: 14, height: 14, cellWidth: 6, context: "\(providerContext) · \(m)")
-                .help("\(providerContext) · \(m) · 尚无探测记录")
-        } else {
-            let up = MonitorPresentation.uptimePercent(log) ?? 0
-            MonitorSparkline(log: log, slots: 14, height: 14, cellWidth: 6, context: "\(providerContext) · \(m)")
-                .help("\(providerContext) · \(m) · 绿=通过 <3s，橙=通过 3–8s，紫=通过 ≥8s，蓝=通过但无耗时，红=上游或 CPA 链路失败")
-            Text("\(up)%")
-                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                .foregroundStyle(up >= 95
-                    ? Color(red: 0.22, green: 0.58, blue: 0.40)
-                    : (up >= 80 ? Color.orange : Color.red))
-                .frame(width: 34, alignment: .trailing)
-                .help("\(providerContext) · \(m) · 已采样探测通过率 \(up)%（CPA 链路失败计为失败）")
-        }
-    }
-
-    private var providerContext: String {
-        "\(entry.name ?? "Provider") · \(entry.id.prefix(8))"
-    }
-
-    /// 实战监控徽章:探测延迟 / CPA 链路状态 / 最近验证时间。
-    /// 拆成独立方法:内联在主行时表达式过复杂,SwiftUI 类型检查超时
-    @ViewBuilder
-    private func monitorBadges(_ entry: HistoryEntry) -> some View {
-        if let ms = entry.latencyMs, ms.isFinite, ms >= 0, entry.healthColor.ok {
-            Text("·")
-            Text(String(format: "%.1fs", ms / 1000))
-                .foregroundStyle(ms > 8000
-                    ? Color(red: 0.85, green: 0.55, blue: 0.15)
-                    : Color.secondary.opacity(0.9))
-                .help("\(providerContext) · 最近一次通过的探测耗时 \(String(format: "%.0f", ms)) ms")
-        }
-        if let label = MonitorPresentation.cpaBadgeLabel(entry) {
-            Text("·")
-            Text(label)
-                .foregroundStyle(entry.currentCPAResult == true
-                    ? Color(red: 0.22, green: 0.58, blue: 0.40)
-                    : Color.secondary)
-                .help("\(providerContext) · " + MonitorPresentation.cpaBadgeHelp(entry))
-        }
-        if let at = entry.healthAt {
-            Text("·")
-            Text(Self.healthAgeStr(at))
-                .help("\(providerContext) · 最近一次探测时间")
-        }
-    }
-
-    /// 健康验证距今的人类可读时长(监控:让"可用"带着新鲜度)
-    static func healthAgeStr(_ at: TimeInterval) -> String {
-        let mins = Int((Date().timeIntervalSince1970 - at) / 60)
-        if mins < 1 { return "刚刚探测" }
-        if mins < 60 { return "\(mins) 分钟前探测" }
-        let hrs = mins / 60
-        if hrs < 24 { return "\(hrs) 小时前探测" }
-        return "\(hrs / 24) 天前探测"
-    }
-
     let entry: HistoryEntry
     let refreshing: Bool
     let busy: Bool
@@ -1344,421 +1282,25 @@ struct HistoryRow: View {
     var probeChanging: Bool = false
     var onSetTags: (String, [String]) -> Void = { _, _ in }
     @State private var showDeleteConfirm = false
-    @State private var showTagsEditor = false
-    @State private var hovered = false
 
-    private var appLaunch: (cmd: String, icon: String, color: Color)? {
-        if entry.targets.contains("grok") { return ("grok", "sparkles", Color(red: 0.35, green: 0.45, blue: 0.85)) }
-        if entry.targets.contains("ccswitch-opencode") { return ("opencode", "chevron.left.forwardslash.chevron.right", Color(red: 0.25, green: 0.48, blue: 0.85)) }
-        if entry.targets.contains("ccswitch-codex") { return ("codex", "c.circle.fill", Color(red: 0.22, green: 0.62, blue: 0.40)) }
-        if entry.targets.contains("ccswitch") { return ("claude", "star.fill", Color(red: 0.85, green: 0.48, blue: 0.18)) }
-        if entry.targets.contains("cpa") {
-            let models = entry.models ?? (entry.model.map { [$0] } ?? [])
-            // 空模型列表(未探测/探测失败的多 key 条目)不得默认 claude:
-            // CPA 聚合的中转 key 大多是通用 chat 模型,误标 claude 会把
-            // 「打开应用」激活到 Claude Code(真实事故:nvapi 批量导入被显示为 claude)
-            let appType = Core.routeAppType(selectedModels: models, modelsOverride: nil, default: "opencode")
-            switch appType {
-            case "claude": return ("claude", "star.fill", Color(red: 0.85, green: 0.48, blue: 0.18))
-            case "codex": return ("codex", "c.circle.fill", Color(red: 0.22, green: 0.62, blue: 0.40))
-            default: return ("opencode", "chevron.left.forwardslash.chevron.right", Color(red: 0.25, green: 0.48, blue: 0.85))
-            }
-        }
-        return nil
+    static func healthAgeStr(_ at: TimeInterval) -> String {
+        let mins = Int((Date().timeIntervalSince1970 - at) / 60)
+        if mins < 1 { return "刚刚探测" }
+        if mins < 60 { return "\(mins) 分钟前探测" }
+        let hrs = mins / 60
+        if hrs < 24 { return "\(hrs) 小时前探测" }
+        return "\(hrs / 24) 天前探测"
     }
 
     var body: some View {
-        let launch = appLaunch
-        let displayModels = entry.configuredModels
-        // 多 key 条目账本不落 key 字段(只记「N 个 key」),凭据能从 raw 恢复,
-        // 所以按钮可见性也必须走 extractKey —— 否则 v1.4.51 修好的重测/curl 在这类行上根本点不到
-        let testable = !entry.isDSHOnly && entry.status == "active" && entry.url != nil
-            && Core.shared.extractKey(entry) != nil
-        let availability = entry.availability
-        let dotColor: Color = {
-            switch availability {
-            case .available, .proxyAvailable: return Color(red: 0.28, green: 0.68, blue: 0.42)
-            case .partial, .retry, .quota, .chainError, .syncError, .poolPartial: return Color(red: 0.93, green: 0.68, blue: 0.20)
-            case .error, .dead: return Color(red: 0.86, green: 0.28, blue: 0.24)
-            case .probeDisabled, .dshOnly, .unverified, .reachable, .chainUnverified, .inactive: return Color.secondary.opacity(0.65)
+        NativeHistoryRow(row: self) { showDeleteConfirm = true }
+            .frame(maxWidth: .infinity)
+            .confirmationDialog("确认删除?", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
+                Button("删除", role: .destructive) { onDelete() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将删除: \(entry.summary)\n此操作会从已同步的目标（含 Magpie）移除该配置。")
             }
-        }()
-        let detail = entry.displayHealthDetail.map { "\n" + String($0.prefix(240)) } ?? ""
-        let dotTip = "\(providerContext)\n\(availability.label)\(detail)"
-
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .top, spacing: 8) {
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(entry.id, forType: .string)
-                    onCopyId(entry.id)
-                } label: {
-                    Text(entry.id.prefix(8))
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.borderless)
-                .help("点击复制完整 ID")
-                .frame(minWidth: 54, alignment: .leading)
-
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 7, height: 7)
-                    .padding(.top, 4)
-                    .help(dotTip)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(entry.summary)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if availability != .inactive {
-                        Text(availability.label)
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .help(dotTip)
-                    }
-                    HStack(spacing: 6) {
-                        Text(entry.timeStr)
-                        Text("·")
-                        Text(entry.format)
-                        Text("·")
-                        Text(entry.keyMasked)
-                        if entry.targets.contains("dsh") {
-                            Text("DSH")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(Color(red: 0.85, green: 0.55, blue: 0.15))
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 3)
-                                        .fill(Color(red: 0.85, green: 0.55, blue: 0.15).opacity(0.13))
-                                )
-                                .help("\(providerContext) · 已同步到 DeepSeek Harness")
-                        }
-                        if entry.currentCPAResult == false {
-                            // 经 CPA 网关的真实链路探测失败:上游直连是通的,
-                            // 但用户真实流量走的链路断了——行内可见而非只藏在 tooltip
-                            Text("CPA 链路 ✗")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(Color(red: 0.86, green: 0.28, blue: 0.24))
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 3)
-                                        .fill(Color(red: 0.86, green: 0.28, blue: 0.24).opacity(0.13))
-                                )
-                                .help("\(providerContext) · 最近一次 CPA 链路探测失败")
-                        }
-                        ForEach(Array(entry.tags.prefix(3)), id: \.self) { tag in
-                            Text(tag)
-                                .font(.system(size: 9, weight: .medium))
-                                .foregroundStyle(Color.accentColor)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.accentColor.opacity(0.11)))
-                                .help("Provider 标签：\(tag)")
-                        }
-                        if entry.tags.count > 3 {
-                            Text("+\(entry.tags.count - 3)")
-                                .font(.system(size: 9, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .help("还有 \(entry.tags.count - 3) 个 Provider 标签")
-                        }
-                        Button {
-                            showTagsEditor = true
-                        } label: {
-                            Image(systemName: entry.tags.isEmpty ? "tag" : "tag.fill")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(entry.tags.isEmpty ? Color.secondary : Color.accentColor)
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(busy)
-                        .help(entry.tags.isEmpty ? "添加 Provider 标签" : "管理 Provider 标签")
-                        .accessibilityLabel(entry.tags.isEmpty ? "添加 Provider 标签" : "管理 Provider 标签")
-                        .accessibilityIdentifier("provider-tags-button")
-                        .popover(isPresented: $showTagsEditor, arrowEdge: .trailing) {
-                            ProviderTagsEditor(tags: entry.tags) { tags in
-                                onSetTags(entry.id, tags)
-                            }
-                        }
-                        monitorBadges(entry)
-                    }
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-
-                    if !entry.isProbeEnabled {
-                        Text("已禁用所有探测 · 下方采样为历史结果")
-                            .font(.system(size: 10)).foregroundStyle(.secondary)
-                    }
-                    if let credentials = entry.credentialStatusLabel {
-                        Text(credentials).font(.system(size: 10)).foregroundStyle(.secondary)
-                    }
-                    if let modelListStatus = entry.modelListStatusLabel {
-                        Text(modelListStatus).font(.system(size: 10)).foregroundStyle(.secondary)
-                    }
-                    if !displayModels.isEmpty {
-                        Text(entry.upstreamModelStatusLabel)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                        // 每个模型一行:模型名(点击复制)+ 右侧该模型的监控格条
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(displayModels, id: \.self) { m in
-                                HStack(spacing: 8) {
-                                    Button {
-                                        onCopy(m)
-                                    } label: {
-                                        HStack(spacing: 3) {
-                                            Image(systemName: "doc.on.doc")
-                                                .font(.system(size: 10))
-                                                .foregroundStyle(.secondary)
-                                            Text(CCSwitchWriter.copyModelName(for: entry, model: m))
-                                                .font(.system(size: 11, design: .monospaced))
-                                                .lineLimit(1)
-                                                .truncationMode(.middle)
-                                        }
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .foregroundStyle(Color(red: 0.22, green: 0.58, blue: 0.40))
-                                    .help("点击复制，去 \(launch?.cmd ?? "AI 客户端") /model 粘贴即可唯一定位")
-                                    Spacer(minLength: 4)
-                                    modelSparkline(m)
-                                }
-                            }
-                        }
-                        .padding(.top, 1)
-                    }
-                    // key 级格条不再上行:当前死活由圆点和行内状态表达,时间轴历史(何时死/挂几次/
-                    // 延迟趋势)在「监控」弹窗的趋势图与事件记录里完整保留。监控系统本身
-                    // (scanHealth)不受影响，仍会按实际状态更新记录，
-                    // 也是充值后自动复活的检测器
-                }
-
-                Spacer(minLength: 4)
-
-                if entry.status == "active" {
-                    HStack(spacing: 10) {
-                        if entry.url != nil && !entry.isDSHOnly {
-                            Button { onSetProbeEnabled(entry.id, !entry.isProbeEnabled) } label: {
-                                if probeChanging {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                        .frame(width: 14, height: 14)
-                                } else {
-                                    Image(systemName: entry.isProbeEnabled ? "pause.circle" : "eye.slash")
-                                        .font(.system(size: 13, weight: .medium))
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(probeChanging)
-                            .accessibilityLabel(probeChanging
-                                ? "正在修改探测状态"
-                                : (entry.isProbeEnabled ? "停止此 provider 探测" : "恢复此 provider 探测"))
-                            .help(probeChanging
-                                ? "正在保存探测状态，Provider 记录不会删除"
-                                : (entry.isProbeEnabled
-                                    ? "停止此 provider 的自动探测；Provider 记录仍保留"
-                                    : "恢复此 provider 的探测；不会删除历史记录"))
-                        }
-                        if testable {
-                            Button {
-                                onVerify(entry.id)
-                            } label: {
-                                if verifyRunning {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                        .frame(width: 14, height: 14)
-                                } else {
-                                    Image(systemName: "checkmark.seal")
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundStyle(entry.isProbeEnabled
-                                            ? (VerifyPresentation.color(verifyVerdict) ?? Color(red: 0.45, green: 0.45, blue: 0.52))
-                                            : Color.secondary.opacity(0.45))
-                                }
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(verifyRunning || busy || !entry.isProbeEnabled)
-                            .accessibilityLabel(VerifyPresentation.actionLabel)
-                            .help(VerifyPresentation.tooltip(entry: entry, latest: verifyVerdict))
-
-                            Menu {
-                                Button("复制 BaseURL") {
-                                    onCopy(entry.url ?? "")
-                                }
-                                .disabled(entry.url == nil)
-                                Button("复制 API Key") {
-                                    onCopy(Core.shared.extractKey(entry) ?? "")
-                                }
-                                .disabled(!testable)
-                                if !displayModels.isEmpty {
-                                    Menu("复制模型名") {
-                                        ForEach(displayModels, id: \.self) { m in
-                                            let name = CCSwitchWriter.copyModelName(for: entry, model: m)
-                                            Button(name) { onCopy(name) }
-                                        }
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 2) {
-                                    Image(systemName: "terminal")
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundStyle(Color(red: 0.35, green: 0.40, blue: 0.48))
-                                    Image(systemName: "chevron.down")
-                                        .font(.system(size: 7, weight: .semibold))
-                                        .foregroundStyle(.secondary)
-                                }
-                            } primaryAction: {
-                                // 主操作 = 原行为:点击即复制 curl;下拉才是细分复制
-                                onCopyCurl()
-                            }
-                            .disabled(busy)
-                            .help("点击复制可运行的 curl;长按按钮可选复制 BaseURL / API Key / 模型名")
-
-                            Button {
-                                onRefresh(entry.id)
-                            } label: {
-                                if refreshing {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                        .frame(width: 14, height: 14)
-                                } else {
-                                    Image(systemName: "arrow.clockwise")
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundStyle(entry.isProbeEnabled ? Color(red: 0.28, green: 0.48, blue: 0.82) : Color.secondary.opacity(0.45))
-                                }
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(refreshing || busy || !entry.isProbeEnabled)
-                            .accessibilityLabel(MonitorPresentation.refreshActionLabel)
-                            .help(!entry.isProbeEnabled ? "此 provider 已禁用探测，请先开启「允许探测」" : (refreshing ? "测试中…" : "可用性重测：验证上游和适用的 CPA 链路，并更新模型列表"))
-
-                            Menu {
-                                Section("同步到…") {
-                                    Button { onSyncTarget(entry.id, "ccswitch") } label: {
-                                        Label("cc-switch(编码 Agent)", systemImage: "star.fill")
-                                    }
-                                    Button { onSyncTarget(entry.id, "cpa") } label: {
-                                        Label("CPA(本地聚合池)", systemImage: "shippingbox.fill")
-                                    }
-                                    Button { onSyncTarget(entry.id, "dsh") } label: {
-                                        Label(entry.targets.contains("dsh") ? "DSH(重新同步)" : "DSH(DeepSeek Harness)",
-                                              systemImage: "arrow.down.circle")
-                                    }
-                                    Button { onSyncTarget(entry.id, "grok") } label: {
-                                        Label("Grok Build", systemImage: "sparkles")
-                                    }
-                                    Button { onSyncTarget(entry.id, "magpie") } label: {
-                                        Label(entry.targets.contains("magpie") ? "Magpie(重新同步)" : "Magpie",
-                                              systemImage: "server.rack")
-                                    }
-                                }
-                            } label: {
-                                Image(systemName: entry.targets.contains("dsh")
-                                      ? "checkmark.circle.fill" : "arrow.down.circle")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(Color(red: 0.85, green: 0.55, blue: 0.15))
-                            }
-                            .menuStyle(.borderlessButton)
-                            .disabled(busy)
-                            .help("选择同步目标")
-                        }
-                        if entry.isDSHOnly {
-                            Button { onSyncTarget(entry.id, "dsh") } label: {
-                                Image(systemName: "arrow.down.circle")
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(busy)
-                            .help("\(providerContext) · 重新同步 DSH")
-                        }
-                        if let app = launch {
-                            Button {
-                                onLaunchApp(entry.id, app.cmd)
-                            } label: {
-                                Image(systemName: app.icon)
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(app.color)
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(busy)
-                            .help(
-                                entry.targets.contains("cpa") && !entry.targets.contains(where: { $0.hasPrefix("ccswitch") })
-                                ? "写入 cc-switch 并打开 \(app.cmd)"
-                                : "打开 \(app.cmd)"
-                            )
-                        }
-                        Button {
-                            onEdit()
-                        } label: {
-                            Image(systemName: "pencil")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(Color(red: 0.55, green: 0.55, blue: 0.62))
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(busy)
-                        .help("编辑模型 / 名称")
-                        Button {
-                            showDeleteConfirm = true
-                        } label: {
-                            Image(systemName: "trash")
-                                .font(.system(size: 12))
-                                .foregroundStyle(Color(red: 0.78, green: 0.28, blue: 0.24).opacity(0.85))
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(busy)
-                        .help("删除")
-                        .confirmationDialog(
-                            "确认删除?",
-                            isPresented: $showDeleteConfirm,
-                            titleVisibility: .visible
-                        ) {
-                            Button("删除", role: .destructive) { onDelete() }
-                            Button("取消", role: .cancel) {}
-                        } message: {
-                            Text("将删除: \(entry.summary)\n此操作会从已同步的目标（含 Magpie）移除该配置。")
-                        }
-                        if entry.ccMissing == true {
-                            Button {
-                                onReimport()
-                            } label: {
-                                Image(systemName: "arrow.uturn.backward.circle")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(Color(red: 0.85, green: 0.55, blue: 0.15))
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(busy)
-                            .help("重新导入 cc-switch(provider 缺失但 key 可用)")
-                        }
-                    }
-                } else {
-                    Text("已删")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 7)
-        // 行 hover:URL/模型/key 掩码/健康详情/延迟/uptime/CPA 链路/鉴定/写入目标
-        // (行本身保持紧凑,信息全放悬浮层)
-        .help(entry.richTooltip)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(highlighted
-                      ? Color.accentColor.opacity(0.10)
-                      : (hovered ? Color.primary.opacity(0.04) : Color.clear))
-                .overlay(
-                    highlighted
-                        ? RoundedRectangle(cornerRadius: 8)
-                            .strokeBorder(Color.accentColor.opacity(0.5), lineWidth: 1)
-                        : nil
-                )
-        )
-        .animation(.easeOut(duration: 0.2), value: highlighted)
-        .onHover { hovered = $0 }
-        .contentShape(Rectangle())
     }
 }
 
@@ -3794,9 +3336,20 @@ private final class HistoryRevealAnchorView: NSView {
             guard self.pulse > 0, self.pulse != self.completedPulse, let window = self.window,
                   !self.bounds.isEmpty else { return }
             window.contentView?.layoutSubtreeIfNeeded()
-            let header = NSRect(x: self.bounds.minX, y: self.bounds.minY,
-                                width: self.bounds.width, height: min(32, self.bounds.height))
-            self.scrollToVisible(header)
+            guard let scrollView = enclosingScrollView,
+                  let documentView = scrollView.documentView else { return }
+            let clipView = scrollView.contentView
+
+            // `scrollToVisible` only guarantees the anchor intersects the viewport. If the
+            // previous target is still partially visible, AppKit may leave the row header
+            // clipped, which makes repeated import/reveal land in the middle of a Provider.
+            // Scroll to the anchor's document-space top explicitly, then clamp to the real
+            // document range so the first/last row remains valid as well.
+            let anchorInDocument = convert(NSRect(origin: .zero, size: bounds.size), to: documentView)
+            let maximumY = max(0, documentView.bounds.height - clipView.bounds.height)
+            let targetY = min(maximumY, max(0, anchorInDocument.minY))
+            clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: targetY))
+            scrollView.reflectScrolledClipView(clipView)
             self.completedPulse = self.pulse
         }
     }

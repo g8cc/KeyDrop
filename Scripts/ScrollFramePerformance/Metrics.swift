@@ -39,6 +39,16 @@ struct PaginationCoverage {
     }
 }
 
+// 顶部、底部和返回顶部都保留真实的显示回调，避免慢帧跨过三角波的尖点。
+// 这里只决定实际滚动目标；位置覆盖、时长、帧预算仍由真实采样独立核验。
+func thumbSweepFraction(elapsed: Double, duration: Double) -> Double {
+    let progress = min(1, max(0, elapsed / duration))
+    if progress <= 0.05 || progress >= 0.95 { return 0 }
+    if progress < 0.45 { return (progress - 0.05) / 0.4 }
+    if progress <= 0.55 { return 1 }
+    return (0.95 - progress) / 0.4
+}
+
 func timingStats(_ values: [Double]) -> [String: Double] {
     let sorted = values.filter(\.isFinite).sorted()
     guard !sorted.isEmpty else { return [:] }
@@ -161,6 +171,16 @@ func runMetricSelfTests() -> Int {
     func evaluate(_ frames: [FrameSample], phase: String = "thumb-first") -> PhaseResult {
         evaluatePhase(phase, samples: frames, frameBudgetMS: budget, duration: 2)
     }
+    check(thumbSweepFraction(elapsed: 0.4, duration: 15) == 0,
+          "首次真实采样前顶部留有停留时间")
+    check(thumbSweepFraction(elapsed: 7.3, duration: 15) == 1
+          && thumbSweepFraction(elapsed: 7.8, duration: 15) == 1,
+          "跨过中点的慢帧仍实际滚到并停留在底部")
+    check(thumbSweepFraction(elapsed: 14.5, duration: 15) == 0,
+          "阶段结束前实际返回顶部并留出取样时间")
+    let sweep = stride(from: 0.4, through: 14.9, by: 0.3).map { thumbSweepFraction(elapsed: $0, duration: 15) }
+    check(sweep.contains(0) && sweep.contains(1) && sweep.allSatisfy { (0...1).contains($0) },
+          "不规则回调时完整扫描两端且不越界")
     check(timingStats([]).isEmpty, "空样本不生成伪造分位数")
     check(timingStats([1,2,3,4])["median"] == 2 && timingStats([1,2,3,4])["p95"] == 4, "分位数采用 nearest rank")
     check(evaluate(fixture()).passed, "可见、未激活、足量滚动样本可通过")

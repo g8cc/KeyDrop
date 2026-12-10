@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 swift build
 BIN_DIR="$(swift build --show-bin-path)"
 swiftc -swift-version 5 -I "$BIN_DIR/Modules" -I "$BIN_DIR/CSQLite.build" \
-    Sources/KeyDrop/AppDelegate.swift Sources/KeyDrop/UI.swift \
+    Sources/KeyDrop/AppDelegate.swift Sources/KeyDrop/UI.swift Sources/KeyDrop/ProviderRow.swift \
     Sources/KeyDrop/MainWindow.swift Sources/KeyDrop/Updater.swift \
     Sources/KeyDrop/CLI.swift Sources/KeyDrop/ModelPicker.swift Sources/KeyDrop/MCPImageServer.swift \
     Scripts/PanelLayout/main.swift \

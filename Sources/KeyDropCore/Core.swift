@@ -548,6 +548,7 @@ public final class Core {
             let test = APITester.test(url: url, key: key, proxy: proxyURL,
                                       preferredModel: requestedChatModels.first ?? parsed.model,
                                       importedModels: requestedChatModels.isEmpty ? parsed.models : requestedChatModels,
+                                      probePool: !requestedModels.isEmpty && requestedChatModels.isEmpty ? requestedModels : nil,
                                       styleHint: inputStyle)
             probedTest = test
             try operation?.checkCancellation()
@@ -656,6 +657,10 @@ public final class Core {
                     var failures: [String] = []
                     for m in picked {
                         try operation?.checkCancellation()
+                        if Self.isNonChatModel(m) {
+                            verified.append(m) // Saved selection, without creating verification evidence.
+                            continue
+                        }
                         let check = APITester.testModelChat(base: url, key: key, model: m, proxy: verifyProxy, styleHint: test.style)
                         if check.ok {
                             verifiedStyle = check.style
@@ -669,10 +674,11 @@ public final class Core {
                         throw ParseError.io("输入的 \(picked.count) 个模型均验证失败: \(failures.joined(separator: "; "))")
                     }
                     selectedModels = verified
-                    if failures.isEmpty {
-                        notes.append("模型验证通过: \(verified.count) 个全部可用")
-                    } else {
-                        notes.append("模型验证: \(verified.count) 个通过,\(failures.count) 个失败已跳过(\(failures.prefix(2).joined(separator: "; "))\(failures.count > 2 ? " 等" : ""))")
+                    let chatCount = verified.filter { !Self.isNonChatModel($0) }.count
+                    if failures.isEmpty, chatCount > 0 {
+                        notes.append("文本对话模型验证通过: \(chatCount) 个")
+                    } else if !failures.isEmpty {
+                        notes.append("文本对话模型验证: \(chatCount) 个通过,\(failures.count) 个失败已跳过(\(failures.prefix(2).joined(separator: "; "))\(failures.count > 2 ? " 等" : ""))")
                     }
                 }
             } else if !test.workingModels.isEmpty, !test.quotaModels.isEmpty,
@@ -728,7 +734,14 @@ public final class Core {
                 selectedModels = strict
             }
         }
-        parsed.model = selectedModels.first
+        parsed.model = Self.preferredChatModel(selectedModels) ?? selectedModels.first
+        let specializedCount = selectedModels.filter(Self.isNonChatModel).count
+        if specializedCount > 0 {
+            notes.append("已保留 \(specializedCount) 个专用模型，需对应接口验证；未发送文本探测，不代表图片、音频或视频能力已通过")
+            if selectedModels.allSatisfy(Self.isNonChatModel), addHealth != nil {
+                addHealth = ("reachable", "专用模型配置已保留，需对应接口验证；未执行文本对话探测")
+            }
+        }
 
         let useGrok = grokOverride ?? prefs.useGrok
         let routedAppType = Self.routeAppType(selectedModels: selectedModels, modelsOverride: models, default: appType, forced: appTypeForced)
@@ -2522,13 +2535,16 @@ public final class Core {
         return "opencode"
     }
 
-    /// 非 chat 模型判定:纯图生 / 视觉 / 嵌入 / 重排 / 语音 / OCR 等。
+    /// 需要专用接口的模型:图像/视频生成、嵌入、重排、语音、OCR 等。
     /// 这类模型不能当编码/对话 agent 的激活模型,选中后会让 codex/opencode 拿图生模型当默认。
     /// 关键词边界用 (前导分隔或开头)+词尾,避免误伤 vision-capable chat 模型(如 "deepseek-v4-flash-vision",
     /// 它仍是对话模型,不含 image/embed 等纯非 chat 标记)。真实事故:fal-ai/gpt-image-2 被当 codex 默认模型。
     public static func isNonChatModel(_ m: String) -> Bool {
         let l = m.lowercased()
-        return l.range(of: #"(?:^|[-/._])(image|dall|dalle|flux|sora|video|whisper|tts|embed|embedding|rerank|reranker|moderation|realtime|ocr|speech|audio)\b"#, options: .regularExpression) != nil
+        // Capabilities can have an attached version, such as Xing-Video2.1.
+        // Keep the word boundary for punctuation/Unicode and also allow digits;
+        // substrings like "audiobook" must not be classified as speech models.
+        return l.range(of: #"(?:^|[-/._])(image|dall|dalle|flux|sora|video|whisper|tts|asr|embed|embedding|rerank|reranker|moderation|realtime|ocr|speech|audio)(?=\b|[0-9])"#, options: .regularExpression) != nil
     }
 
     /// 已知 chat 家族(deepseek/qwen/kimi/glm/llama/mistral/minimax/mimo/longcat/grok/yi/phi 等)。
@@ -3372,7 +3388,7 @@ public final class Core {
             // 全灰到下一次扫描;失败也记红格——监控如实记录失败轨迹)
             let verifyProxy = proxyForHealth()
             for m in models {
-                if verify && entry.isProbeEnabled {
+                if verify && entry.isProbeEnabled && !Self.isNonChatModel(m) {
                     // 先直连再代理:验证端点拿到代理就只走代理(无直连回退),本机代理对
                     // 回环/内网网关会返 502,直接传代理会把本可直连的模型全判失败(与 add() 同口径)
                     var check = APITester.testModelChat(base: url, key: effectiveKey, model: m, styleHint: entry.apiStyle)
@@ -3400,8 +3416,12 @@ public final class Core {
             }
             newModels = verified
             entry.models = verified
-            entry.model = verified.first
+            entry.model = Self.preferredChatModel(verified) ?? verified.first
             lines.append("✓ 模型已更新: \(verified.joined(separator: ", "))")
+            let specializedCount = verified.filter(Self.isNonChatModel).count
+            if specializedCount > 0 {
+                lines.append("已保留 \(specializedCount) 个专用模型，需对应接口验证；未执行文本探测")
+            }
         }
         if let name, !name.isEmpty {
             entry.name = name

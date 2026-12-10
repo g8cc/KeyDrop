@@ -13,6 +13,22 @@ enum HistoryTests {
     }
 
     static func run(_ h: Harness) {
+        h.runSuite("History.专用模态旧文本采样不代表模型失败或通过") { t in
+            var record = entry("modality-evidence", ts: 1)
+            record.models = ["xing4.1-preview", "Xing-Video2.1", "xing-audio3.0"]
+            record.healthAt = 20
+            record.modelProbeLog = record.scopedProbePoints([
+                "xing4.1-preview": ProbePoint(t: 20, ms: 10, ok: true),
+                "Xing-Video2.1": ProbePoint(t: 20, ms: 10, ok: false),
+                "xing-audio3.0": ProbePoint(t: 20, ms: 10, ok: true)
+            ]).mapValues { [$0] }
+            t.equal(record.upstreamModelStatus.passed, 1, "专用模型的旧 chat 成功不能冒充模态验证")
+            t.equal(record.upstreamModelStatus.failed, 0, "专用模型的旧 chat 失败不判定模态失败")
+            t.equal(record.upstreamModelStatus.untested, 2, "保留明确的未验证状态")
+            t.equal(Set(record.modelUptimes.keys), Set(["xing4.1-preview"]), "专用模型旧文本样本不生成模态通过率")
+            t.contains(record.upstreamModelStatusLabel, "需对应接口验证", "状态说明专用模型的验证限制")
+            t.expect(record.modelProbeLog?["Xing-Video2.1"]?.isEmpty == false, "原采样保留以供追溯")
+        }
         h.runSuite("History.CPA stale badge cannot contradict current upstream evidence") { t in
             var e = entry("crouter-stale-cpa", ts: 1)
             e.targets = ["cpa"]
@@ -40,7 +56,7 @@ enum HistoryTests {
             setPoints(["chat-a": ProbePoint(t: 20, ms: 1, ok: true, cpa: true),
                        "chat-b": ProbePoint(t: 20, ms: 1, ok: true),
                        "gpt-image-2": ProbePoint(t: 20, ms: 1, ok: true)])
-            t.equal(e.upstreamModelStatus.passed, 3, "三个上游模型均已通过")
+            t.equal(e.upstreamModelStatus.passed, 2, "仅对话模型已通过，生图模型需对应接口验证")
             t.equal(e.cpaModelStatus.total, 2, "生图模型不参与 CPA chat 统计")
             t.equal(e.cpaModelStatus.passed, 1, "只计算真正通过的 CPA 模型")
             t.expect(e.currentCPAResult == nil && !e.healthColor.ok, "部分链路没测不能整行标绿")
@@ -53,7 +69,7 @@ enum HistoryTests {
             t.equal(e.upstreamModelStatus.failed, 0, "链路失败不冒充上游模型失败")
             e.models = ["chat-a", "gpt-image-2"]
             t.equal(e.currentCPAResult, true, "取消失败模型后按当前选择判断")
-            t.expect(e.healthColor.ok, "当前选择的完整链路均通过后可用")
+            t.equal(e.availability, .partial, "对话链路已通过，专用模型仍未验证")
             e.key = "sk-replaced-fixture"
             t.expect(e.currentCPAResult == nil, "旧 key 的链路成功不证明新 key")
             t.equal(e.upstreamModelStatus.untested, 2, "换 key 后旧上游采样也不再有效")
